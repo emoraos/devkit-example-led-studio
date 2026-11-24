@@ -1,4 +1,4 @@
-// File version: 0.3.35
+// File version: 0.3.36
 // SPDX-License-Identifier: MIT
 // Browser transport for the local producer. MQTT credentials stay in Python.
 import {errorText, hasText, t} from './i18n.js';
@@ -52,6 +52,23 @@ function routeShutdownResults(loss, release, writer) {
   return {receipt, readback:stopReadback(loss.output_stopped, writer ?? loss.writer_readback)};
 }
 
+function lampDisplayKey(lamp) {
+  if (!lamp) return null;
+  const uid = /^[a-f0-9]{24}$/i.test(lamp.uid) ? lamp.uid.toUpperCase() : null;
+  const identity = uid ?? lamp.id ?? lamp.instance_id;
+  return identity ? JSON.stringify([lamp.fixture, uid !== null, identity]) : null;
+}
+
+export function firstTemplateReceipt(first) {
+  const receipt = first?.receipt;
+  if (!receipt) return null;
+  if (receipt.fixture === true) return t('simulatedOutput');
+  const original = receipt.original_operation?.operation;
+  const status = receipt.status === 'APPLIED' && (receipt.device_applied !== true || !original)
+    ? t('unconfirmed') : resultStatus(receipt.status);
+  return describeResult(status, receipt, receipt.command_id || receipt.request_id);
+}
+
 function localError(code) {
   return Object.assign(Error(errorText({code})), {code});
 }
@@ -71,7 +88,7 @@ export class Producer extends EventTarget {
   note(text) { this.dispatchEvent(new CustomEvent('note', {detail:text})); }
   async api(path, body, exitCause) {
     const headers = {};
-    const heartbeat = path === 'status' && !this.stopped && !this.stopInFlight && !globalThis.document?.hidden;
+    const heartbeat = path === 'status' && !this.stopped && !this.stopInFlight && !this.exitInFlight && !globalThis.document?.hidden;
     if (this.pageId && (heartbeat || path === 'start' || path === 'stop')) headers['X-Studio-Page'] = this.pageId;
     if (exitCause) headers['X-Studio-Exit'] = exitCause;
     const response = await fetch('/api/' + path, body === undefined ? {cache:'no-store', headers} : {
@@ -92,15 +109,20 @@ export class Producer extends EventTarget {
     this.snapshotRevision = revision;
     const previous = this.selected?.instance_id, reattaching = this.reattachingUid;
     const previouslyConfigured = Boolean(this.driverSettings);
-    const previousService = this.service?.service_instance;
     this.service = value.service; this.selected = value.selected; this.devices = value.devices;
     this.connected = value.service.connected; this.online = value.service.online;
-    this.driverSettings = this.connected && this.online ? value.driver_settings : null;
-    // Keep the chosen layout during STOP and across missing settings for this lamp.
-    // Command admission continues to require the current driver settings.
-    if (previous !== this.selected?.instance_id || previousService !== this.service.service_instance)
+    const driver = value.driver_settings;
+    this.driverSettings = this.connected && this.online && value.ready === true && this.selected &&
+      (driver?.instance_id == null || driver.instance_id === this.selected.instance_id) &&
+      (driver?.state == null || driver.state === 'active') ? driver : null;
+    // A change of route generation keeps this lamp's layout. Output
+    // commands still use the current configuration and connection.
+    const identity = lampDisplayKey(this.selected);
+    if (identity && identity !== this.displayIdentity) {
+      this.displayIdentity = identity;
       this.lastDisplayMode = null;
-    if (this.selected?.instance_id && this.mode) this.lastDisplayMode = this.mode;
+    }
+    if (identity && this.mode && !this.stopInFlight) this.lastDisplayMode = this.mode;
     this.reattachingUid = value.reattaching_uid;
     this.activeControlApi = value.active_control_api === true;
     this.active = value.active; this.claimed = Boolean(value.claimed);
@@ -112,6 +134,7 @@ export class Producer extends EventTarget {
     this.settings = value.settings;
     this.lastAck = value.last_result || {};
     this.lastCommand = value.last_command || {};
+    this.firstTemplate = value.first_template ?? null;
     const release=this.lastRelease=value.last_release;
     this.routeShutdown=value.route_shutdown;
     const stop=this.routeShutdown ?? release, led=this.selected?.led;
@@ -170,9 +193,9 @@ export class Producer extends EventTarget {
     const mode = this.driverSettings?.effective?.mode;
     return mode === 'frame' ? 'canvas' : mode === 'effect' ? 'effect' : null;
   }
-  get displayMode() { return this.mode ?? this.lastDisplayMode ?? null; }
+  get displayMode() { return this.lastDisplayMode ?? null; }
   async effectCommand(path, body) {
-    const writer = this.writerId, admission = this.driverSettings;
+    const writer = this.writerId, admission = this.driverSettings, service = this.service?.service_instance;
     const previous = this.effectInFlight;
     if (path === 'update') this.latestEffectUpdate = body;
     const command = (async () => {
@@ -180,8 +203,9 @@ export class Producer extends EventTarget {
       const delay = (this.effectReadyAt ?? 0) - performance.now();
       if (delay > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(delay)));
       if (path === 'update' && this.latestEffectUpdate !== body) return;
-      if (!this.active || !this.pageOwnsWriter || this.stopInFlight || !this.ready || this.mode !== 'effect' ||
-          writer !== this.writerId ||
+      if (!this.active || !this.pageOwnsWriter || this.stopInFlight || this.exitInFlight || this.stopped ||
+          !this.ready || this.mode !== 'effect' || writer !== this.writerId ||
+          body.instance_id !== this.selected?.instance_id || service !== this.service?.service_instance ||
           admission?.revision !== this.driverSettings?.revision)
         throw localError('NO_WRITER');
       try { return await this.api(path, body); }
@@ -192,25 +216,47 @@ export class Producer extends EventTarget {
     finally { if (this.effectInFlight === command) this.effectInFlight = null; }
   }
   async start(settings) {
-    if (!this.ready) throw localError('DEVICE_UNAVAILABLE');
+    if (!this.ready || this.stopped || this.exitInFlight) throw localError('DEVICE_UNAVAILABLE');
+    if (this.active || this.startInFlight || this.stopInFlight) throw localError('OUTPUT_ACTIVE');
     if (!this.supports(this.mode)) throw localError('LED_SETTINGS_NOT_ACTIVE');
+    const instanceId = this.selected.instance_id, admission = this.driverSettings;
     this.starting = this.mode;
+    this.firstTemplate = null;
+    // Capture START independently of delayed edits and change listeners.
+    const start = this.api('start', {settings, instance_id:instanceId, settings_revision:admission.revision});
+    this.startInFlight = start;
     this.changed();
     try {
-      await this.api('start', {settings, instance_id:this.selected.instance_id,
-        settings_revision:this.driverSettings.revision});
-      if (this.active && this.starting === 'effect')
-        this.effectReadyAt = performance.now() + this.driverSettings.effective.period_us / 1000;
+      const reply = await start;
+      if (reply.active && this.active && this.starting === 'effect')
+        this.effectReadyAt = performance.now() + admission.effective.period_us / 1000;
       this.revision++;
     } finally {
       this.starting = null;
+      this.startInFlight = null;
       this.changed();
     }
   }
   async update(settings) {
+    const start = this.startInFlight;
+    if (start) {
+      const edit = {settings};
+      this.startEdit = edit;
+      const reply = await start.catch(() => null);
+      if (this.startEdit !== edit) return;
+      this.startEdit = null;
+      // Deliver the latest edit only to the writer acquired by this START.
+      if (!reply?.active || !reply.writer_id || this.writerId !== reply.writer_id ||
+          this.selected?.instance_id !== reply.selected?.instance_id ||
+          this.service?.service_instance !== reply.service?.service_instance ||
+          this.driverSettings?.revision !== reply.driver_settings?.revision || !this.active) return;
+    }
+    if (this.stopInFlight || this.exitInFlight || this.stopped) return;
     if (!this.active) { this.settings = {...settings}; this.changed(); return; }
-    if (!this.pageOwnsWriter || this.stopInFlight) return;
+    if (!this.pageOwnsWriter) return;
     if (!this.ready || !this.supports(this.mode)) throw localError('LED_SETTINGS_CHANGED');
+    if (this.mode === 'effect' && !this.effectInFlight &&
+        JSON.stringify(settings) === JSON.stringify(this.settings)) return;
     const body = {settings, instance_id:this.selected.instance_id,
       settings_revision:this.driverSettings.revision,
       expected_writer_id:this.writerId ?? undefined};
@@ -220,7 +266,7 @@ export class Producer extends EventTarget {
   }
   frame(rgb) {
     if (!(this.ready && this.active && this.claimed && this.pageOwnsWriter && !this.stopInFlight &&
-          this.mode === 'canvas' && this.supports('canvas'))) return false;
+          !this.exitInFlight && !this.stopped && this.mode === 'canvas' && this.supports('canvas'))) return false;
     if (this.frameBusy) { this.skipped++; return false; }
     this.frameBusy = true;
     const originalTime = Date.now(), sequence = ++this.sequence;
@@ -250,9 +296,23 @@ export class Producer extends EventTarget {
     try { return await this.stopInFlight; }
     finally { this.stopInFlight = null; this.changed(); }
   }
+  async exit(cause) {
+    if (this.exitInFlight) return this.exitInFlight;
+    const start = this.startInFlight;
+    if (!this.exitOwner && !start) return;
+    const exiting = (async () => {
+      // A live page may still get the START reply after it becomes hidden.
+      // The server timeout covers a closed page that cannot get this reply.
+      if (!this.exitOwner && start) await start.catch(() => {});
+      if (this.exitOwner) return this.stop(cause);
+    })();
+    this.exitInFlight = exiting;
+    try { return await exiting; }
+    finally { this.exitInFlight = null; this.changed(); }
+  }
   disconnect() {
     this.stopped = true;
     clearInterval(this.timer);
-    if (this.exitOwner) void this.stop('pagehide').catch(()=>{});
+    return this.exit('pagehide');
   }
 }

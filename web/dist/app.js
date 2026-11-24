@@ -1,6 +1,6 @@
-// File version: 0.3.35
+// File version: 0.3.36
 // SPDX-License-Identifier: MIT
-import {errorMessage, Producer} from './producer.js';
+import {errorMessage, firstTemplateReceipt, Producer} from './producer.js';
 import {Comet, effectFrame, sampleFrame, scaleFrame, softenColors} from './canvas.js';
 import {batteryPercent, frameDelivery, nativeOutputStatus, outputFaultText, visualPreview} from './display.js';
 import {language, setLanguage, t} from './i18n.js';
@@ -93,6 +93,9 @@ function renderStatus() {
   $('output-state').textContent=previewOnly || verified ? '' : nativeStatus ?? t(!p.active ? 'notStarted' :
     s.fixture ? 'simulatedOutput' : applied ? 'requestApplied' : 'requestSubmitted');
   const shutdown=p.shutdown;
+  const first = effectMode ? firstTemplateReceipt(p.firstTemplate) : null;
+  $('first-template-row').hidden=!first;
+  $('first-template-receipt').textContent=first ?? '';
   $('shutdown-status').hidden=!shutdown;
   $('shutdown-receipt').textContent=shutdown?.receipt ?? '';
   $('shutdown-readback').textContent=shutdown?.readback ?? '';
@@ -100,7 +103,7 @@ function renderStatus() {
   $('output-fault').hidden=!fault;
   $('output-fault').textContent=fault ?? '';
 
-  $('start').disabled=!p.ready || p.active || Boolean(p.starting) || !supported || p.otherOwner;
+  $('start').disabled=!p.ready || p.active || Boolean(p.starting || p.stopInFlight || p.exitInFlight) || !supported || p.otherOwner;
   $('stop').disabled=!p.ready || !p.pageOwnsWriter || p.stopInFlight || !(p.active || p.claimed);
   $('pulse-controls').hidden=!effectMode || !p.capabilities.pulse;
   $('pulse').disabled=!(p.active && p.pageOwnsWriter && !p.stopInFlight && p.capabilities.pulse && mode === 'effect' && p.ready);
@@ -150,12 +153,14 @@ async function apply() {
   catch(error) { notify(error); }
 }
 for(const id of ['effect','brightness','color','color2','period','transition','direction','form','keep-phase']) {
-  $(id).addEventListener('input',()=>{
+  const edit = () => {
     $(id).setCustomValidity('');
     $('brightness-value').textContent=`${$('brightness').value} / 255`;
     clearTimeout(configTimer); configTimer=setTimeout(apply,100);
     renderStatus();
-  });
+  };
+  $(id).addEventListener('input',edit);
+  $(id).addEventListener('change',edit);
 }
 for(const id of ['diameter','decay','wavelength','color-period']) $(id).addEventListener('input',()=>{
   comet.radius=+$('diameter').value/2; comet.decay=+$('decay').value;
@@ -202,11 +207,12 @@ canvas.addEventListener('pointermove',event=>{
 canvas.addEventListener('pointerdown',event=>{if(event.pointerType!=='mouse')canvas.setPointerCapture(event.pointerId);});
 canvas.addEventListener('pointerleave',()=>{comet.leave();$('coordinates').textContent='X —   Y —';});
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden && producer.exitOwner)producer.stop('hidden')
-    .then(()=>notify('stopReturned'))
-    .catch(error=>notify(error));
+  if (document.hidden) void producer.exit('hidden').catch(error=>notify(error));
 });
-window.addEventListener('pagehide',event=>{if(!event.persisted)producer.disconnect();});
+window.addEventListener('pagehide',event=>{
+  const exit = event.persisted ? producer.exit('pagehide') : producer.disconnect();
+  void exit.catch(()=>{});
+});
 producer.addEventListener('change',renderStatus);
 producer.addEventListener('note',event=>notify(event.detail));
 matrix.addEventListener('pointermove',event=>{

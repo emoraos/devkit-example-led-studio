@@ -1,4 +1,4 @@
-# File version: 0.3.34
+# File version: 0.3.36
 # SPDX-License-Identifier: MIT
 """Control lamp frames, effects and output ownership through Finnox."""
 from __future__ import annotations
@@ -156,6 +156,7 @@ class FinnoxProducer:
         self.settings = None
         self.last_result = None
         self.last_command = None
+        self.first_template = None
         self.last_release = None
         self.route_shutdown = None
         self.control_started_ms = 0
@@ -205,7 +206,7 @@ class FinnoxProducer:
             self.selected_identity = None
             self.reattaching = False
             self.selection += 1
-            self.settings_read_at = self.latest_driver_settings = None
+            self.settings_read_at = self.latest_driver_settings = self.first_template = None
             self._drop_control()
             self.passive_stop = None
             self.generation = service["generation"]
@@ -275,7 +276,7 @@ class FinnoxProducer:
             self._drop_control()
             self.selected_identity = device_identity(target)
             self.reattaching = False
-            self.settings = self.last_result = self.last_command = self.last_error = None
+            self.settings = self.last_result = self.last_command = self.last_error = self.first_template = None
             self.last_release = None
             self.passive_stop = None
             self.last_poll = 0
@@ -670,6 +671,7 @@ class FinnoxProducer:
                 writer_id=self.writer_id, claimed=claimed,
                 browser_page=self.browser_page, browser_exit=self.browser_exit,
                 sent=self.sent, skipped=self.skipped, last_result=self.last_result, last_command=self.last_command,
+                first_template=self.first_template,
                 error=self.last_error, require_real=self.require_real, route=self.route,
                 sdk_version=self.client.sdk_version,
                 template_queue_api=getattr(self.client, 'template_queue_api', False),
@@ -740,6 +742,7 @@ class FinnoxProducer:
                 self._error('STALE_DEVICE', '读回期间 Finnox 服务或灯板已改变')
             self._accept_device_read(observed, service)
             target = self._target(instance_id)
+            self.first_template = None
             result = self._write_artwork(settings, target, settings_revision, engineering_readback)
             self.reattaching = False
             result['reattaching_uid'] = None
@@ -818,9 +821,19 @@ class FinnoxProducer:
     def _start(self, settings, target, admission, engineering_readback):
         acquired = self._ensure_control(admission, engineering_readback=engineering_readback)
         if admission['effective']['mode'] == 'effect':
-            self._record(invoke(self.control.effect, settings['effect'],
-                                query_unknown_original=True,
-                                **effect_arguments(settings)))
+            if acquired:
+                self.last_command = None
+            try:
+                self._record(invoke(self.control.effect, settings['effect'],
+                                    query_unknown_original=True, **effect_arguments(settings)))
+            finally:
+                if acquired and self.last_command is not None:
+                    # Live edits replace last_command. Keep the START receipt
+                    # associated with the instance and the submitted artwork.
+                    self.first_template = dict(instance_id=target['instance_id'],
+                                               settings_revision=admission['revision'],
+                                               requested_artwork=copy.deepcopy(settings),
+                                               receipt=copy.deepcopy(self.last_command))
         if acquired and target.get('fixture') is False:
             # Native finite receipts need a current state read for writer ownership.
             self._accept_device_read(self.client.refresh_device(self.device), self._check_epoch())

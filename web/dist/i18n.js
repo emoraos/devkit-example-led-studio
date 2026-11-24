@@ -1,4 +1,4 @@
-// File version: 0.3.32
+// File version: 0.3.36
 // SPDX-License-Identifier: MIT
 const messages = {
   language: ['Language', '语言'],
@@ -88,6 +88,7 @@ const messages = {
   notStarted: ['Output off', '未输出'],
   simulatedOutput: ['Simulated output', '仿真输出'],
   requestApplied: ['Lamp applied the request', '灯板已应用请求'],
+  firstTemplateResult: ['Initial effect receipt', '首条模板回执'],
   requestSubmitted: ['Request submitted', '已提交请求'],
   waitingFirst: ['Waiting for first frame', '等待首帧'],
   outputVerified: ['Frame output verified', '已确认画面输出'],

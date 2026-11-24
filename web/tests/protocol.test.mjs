@@ -1,4 +1,4 @@
-// File version: 0.3.35
+// File version: 0.3.36
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,7 +19,7 @@ test('battery shows a fresh percentage and never substitutes voltage',()=>{
   assert.equal(batteryPercent(sample,9999),'未知');
 });
 import {rainbow,luminance,RAINBOW_LUMINANCE} from '../dist/rainbow.js';
-import {errorMessage, Producer} from '../dist/producer.js';
+import {errorMessage, firstTemplateReceipt, Producer} from '../dist/producer.js';
 
 test('display pipeline keeps missing, lower-bound, zero and output counts distinct', () => {
   assert.deepEqual(frameDelivery({accepted:'10',device_applied:'9'}), {received:'未知',replaced:'未知',output:'未知'});
@@ -303,16 +303,64 @@ test('template chase follows the physical columns from the bottom-left corner', 
   ]);
 });
 
-test('template layout survives STOP snapshots without supplying command settings', async () => {
+function templateSession(overrides = {}) {
+  return {schema:'finnox.led.producer/1', snapshot_revision:'1',
+    service:{connected:true, online:true, service_instance:'service'},
+    selected:{instance_id:'lamp', uid:'112233445566778899AABBCC', fixture:false},
+    ready:true, active:false, claimed:false, writer_id:null,
+    driver_settings:{instance_id:'lamp', state:'active', revision:'3',
+      effective:{mode:'effect', period_us:1000}},
+    features:{canvas:true, effect:true, pulse:true}, ...overrides};
+}
+
+test('START uses the latest input and live edits keep the initial template receipt', async () => {
   const previousFetch = globalThis.fetch;
   const p = new Producer('page', {previewOnly:true});
-  const state = {schema:'finnox.led.producer/1', snapshot_revision:'1',
-    service:{connected:true, online:true, service_instance:'service'},
-    selected:{instance_id:'lamp'}, ready:true, active:true, claimed:true, writer_id:'writer',
-    driver_settings:{revision:'3', effective:{mode:'effect', period_us:40000}},
-    features:{canvas:true, effect:true, pulse:true}};
-  const stopped = {...state, snapshot_revision:'3', driver_settings:null,
-    active:false, claimed:false, writer_id:null};
+  const state = templateSession();
+  const session = {...state, snapshot_revision:'2', active:true, claimed:true,
+    browser_page:'page', writer_id:'writer'};
+  const first = {instance_id:'lamp', settings_revision:'3', requested_artwork:{brightness:31},
+    receipt:{status:'APPLIED',device_applied:true,fixture:false,request_id:'start-request',
+      original_operation:{operation:'24'}}};
+  let respond;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push([url, body]);
+    if (url === '/api/start') return new Promise(resolve => { respond = resolve; });
+    return {ok:true, json:async () => ({...session, snapshot_revision:String(calls.length+1),
+      settings:body.settings, first_template:first, last_command:{request_id:'another-request'}})};
+  };
+  try {
+    p.adopt(state);
+    await p.update({brightness:14});
+    assert.deepEqual(calls, []);
+    const start = p.start({brightness:31});
+    const obsolete = p.update({brightness:72});
+    const latest = p.update({brightness:90});
+    respond({ok:true, json:async () => ({...session, settings:first.requested_artwork, first_template:first})});
+    await Promise.all([start, obsolete, latest]);
+    await p.update({brightness:90});
+    await p.update({brightness:125});
+    assert.deepEqual(calls, [
+      ['/api/start',{settings:{brightness:31},instance_id:'lamp',settings_revision:'3'}],
+      ['/api/update',{settings:{brightness:90},instance_id:'lamp',settings_revision:'3',expected_writer_id:'writer'}],
+      ['/api/update',{settings:{brightness:125},instance_id:'lamp',settings_revision:'3',expected_writer_id:'writer'}],
+    ]);
+    assert.deepEqual(p.firstTemplate, first);
+    assert.match(firstTemplateReceipt(first), /已执行.*24/);
+    assert.match(firstTemplateReceipt({receipt:{status:'APPLIED',command_id:'via-host'}}), /未确认.*via-host/);
+    assert.equal(firstTemplateReceipt({receipt:{status:'APPLIED',fixture:true}}), t('simulatedOutput'));
+  } finally { globalThis.fetch = previousFetch; }
+});
+
+test('template layout survives STOP and generation changes until a confirmed mode replaces it', async () => {
+  const previousFetch = globalThis.fetch;
+  const p = new Producer('page', {previewOnly:true});
+  const state = templateSession({active:true, claimed:true, writer_id:'writer'});
+  const successor = templateSession({snapshot_revision:'5', service:{...state.service,service_instance:'new'},
+    selected:{...state.selected,uid:state.selected.uid.toLowerCase(),instance_id:'replacement'}});
+  const frameSettings = {...state.driver_settings, revision:'4', effective:{mode:'frame'}};
   let respond;
   const calls = [];
   globalThis.fetch = async (url, options) => {
@@ -322,28 +370,86 @@ test('template layout survives STOP snapshots without supplying command settings
   try {
     p.adopt(state);
     const stopping = p.stop();
-    p.adopt({...state, snapshot_revision:'2', driver_settings:null});
+    p.adopt({...state, snapshot_revision:'2', selected:null, ready:false, driver_settings:null});
     assert.equal(p.mode, null);
     assert.equal(p.displayMode, 'effect');
     assert.equal(p.frame(new Uint8Array(192)), false);
-    await assert.rejects(p.pulse(300, 30), {code:'NO_WRITER'});
-    respond({ok:true, json:async () => stopped});
+    respond({ok:true, json:async () => templateSession({snapshot_revision:'3', driver_settings:null})});
     await stopping;
+    assert.equal(p.displayMode, 'effect');
+    await assert.rejects(p.start({brightness:25}), {code:'LED_SETTINGS_NOT_ACTIVE'});
+    p.adopt({...successor, driver_settings:frameSettings});
     assert.equal(p.mode, null);
     assert.equal(p.displayMode, 'effect');
     await assert.rejects(p.start({brightness:25}), {code:'LED_SETTINGS_NOT_ACTIVE'});
-    assert.deepEqual(calls, [['/api/stop',{instance_id:'lamp',expected_writer_id:'writer'}]]);
-    p.adopt({...state, snapshot_revision:'4', active:false,
-      driver_settings:{revision:'4',effective:{mode:'frame'}}});
+    p.adopt({...successor, snapshot_revision:'6',
+      driver_settings:{...frameSettings, instance_id:'replacement', state:'draft'}});
+    assert.equal(p.mode, null);
+    assert.equal(p.displayMode, 'effect');
+    p.adopt({...successor, snapshot_revision:'7', driver_settings:{...frameSettings, instance_id:'replacement'}});
+    assert.equal(p.mode, 'canvas');
     assert.equal(p.displayMode, 'canvas');
-    p.adopt({...stopped, snapshot_revision:'5', selected:{instance_id:'other'}});
+    p.adopt({...successor, snapshot_revision:'8', selected:{instance_id:'other',uid:'2233445566778899AABBCCDD'},
+      driver_settings:null});
     assert.equal(p.displayMode, null);
-    p.adopt({...state, snapshot_revision:'6'});
-    p.adopt({...stopped, snapshot_revision:'7', service:{...stopped.service,service_instance:'new'}});
-    assert.equal(p.displayMode, null);
-  } finally {
-    globalThis.fetch = previousFetch;
-  }
+    assert.deepEqual(calls, [['/api/stop',{instance_id:'lamp',expected_writer_id:'writer'}]]);
+  } finally { globalThis.fetch = previousFetch; }
+});
+
+test('page exit during START releases its late writer and suppresses pending edits', async () => {
+  const previousFetch = globalThis.fetch;
+  const p = new Producer('page', {previewOnly:true});
+  const state = templateSession();
+  const active = {...state, snapshot_revision:'2', active:true, claimed:true,
+    browser_page:'page', writer_id:'writer'};
+  let finishStart;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, options]);
+    if (url === '/api/start') return new Promise(resolve => { finishStart = resolve; });
+    return {ok:true, json:async () => ({...state, snapshot_revision:'3'})};
+  };
+  try {
+    p.adopt(state);
+    const start = p.start({brightness:31});
+    const edit = p.update({brightness:90});
+    const exit = p.exit('hidden');
+    const close = p.disconnect();
+    finishStart({ok:true, json:async () => active});
+    await Promise.all([start, edit, exit, close]);
+    const [path, stop] = calls[1];
+    assert.deepEqual(calls.map(([url]) => url), ['/api/start', '/api/stop']);
+    assert.equal(path, '/api/stop');
+    assert.deepEqual(JSON.parse(stop.body), {instance_id:'lamp',expected_writer_id:'writer'});
+    assert.equal(stop.headers['X-Studio-Page'], 'page');
+    assert.equal(stop.headers['X-Studio-Exit'], 'hidden');
+    assert.equal(stop.keepalive, true);
+    assert.equal(p.writerId, null);
+  } finally { globalThis.fetch = previousFetch; }
+});
+
+test('closing an already active page sends its STOP without touching another page writer', async () => {
+  const previousFetch = globalThis.fetch;
+  const p = new Producer('page', {previewOnly:true});
+  const state = templateSession({active:true, claimed:true, writer_id:'writer'});
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, options]);
+    return {ok:true, json:async () => templateSession({snapshot_revision:'2'})};
+  };
+  try {
+    p.adopt({...state, browser_page:'another-page'});
+    await p.exit('pagehide');
+    assert.deepEqual(calls, []);
+    p.adopt({...state, browser_page:'page'});
+    await p.disconnect();
+    assert.equal(calls.length, 1);
+    const [path, stop] = calls[0];
+    assert.equal(path, '/api/stop');
+    assert.deepEqual(JSON.parse(stop.body), {instance_id:'lamp',expected_writer_id:'writer'});
+    assert.equal(stop.headers['X-Studio-Exit'], 'pagehide');
+    assert.equal(stop.keepalive, true);
+  } finally { globalThis.fetch = previousFetch; }
 });
 
 test('late producer status cannot revive retired driver settings', () => {

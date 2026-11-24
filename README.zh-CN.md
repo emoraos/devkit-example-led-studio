@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.34 -->
+<!-- File version: 0.3.36 -->
 
 [English](README.md)
 
@@ -42,6 +42,8 @@ python launch.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --require
 ```
 
 启动器会打印本机网址。点击「开始输出」，用完后点「关灯」。按 Ctrl+C 结束启动器。`--route usb|wireless` 核对当前控制路径，`--web-port 0` 自动选空闲端口，`--runtime 10..86400` 可按秒限制测试时长。
+
+「开始」会提交表单中的最新模板参数。开始前的编辑仅更新预览，播放中的编辑沿用已有控制权。诊断区的「首条模板回执」会保留开始时的原始回执。关闭标签页会请求释放该页的控制权。如果释放请求未送达，Studio 在连续八秒未收到页面心跳后回收控制权。
 
 ### Python 直接控灯
 

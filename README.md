@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.34 -->
+<!-- File version: 0.3.36 -->
 
 [简体中文](README.zh-CN.md)
 
@@ -42,6 +42,8 @@ python launch.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --require
 ```
 
 The launcher prints a loopback URL. Click **Start output** and use **Turn off** when finished. Press Ctrl+C to stop the launcher. `--route usb|wireless` checks the current route. `--web-port 0` picks a free port. `--runtime 10..86400` sets an optional test limit in seconds.
+
+Start submits the current template values. Editing before Start only changes the preview. Live edits take effect under the existing writer. The diagnostics row for the first template keeps the original Start receipt even after live edits. Closing the tab requests release of its writer. If the release request is lost, Studio reclaims the writer after eight seconds without a browser heartbeat.
 
 ### Python without a browser
 
