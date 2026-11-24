@@ -1,3 +1,5 @@
+// File version: 0.3.32
+// SPDX-License-Identifier: MIT
 // Six-colour rolling rainbow. All anchors share the same linear-light luminance.
 export const LUMA=[.2126,.7152,.0722];
 export const RAINBOW_LUMINANCE=.42;

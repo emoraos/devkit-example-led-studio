@@ -1,3 +1,5 @@
+// File version: 0.3.32
+// SPDX-License-Identifier: MIT
 import {rainbow,luminance} from './rainbow.js';
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 const wrap = v => (v % 1 + 1) % 1;

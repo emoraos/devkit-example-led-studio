@@ -1,3 +1,5 @@
+// File version: 0.3.32
+// SPDX-License-Identifier: MIT
 import {errorMessage, Producer} from './producer.js';
 import {Comet, effectFrame, sampleFrame, scaleFrame, softenColors} from './canvas.js';
 import {batteryPercent, frameDelivery, nativeOutputStatus, outputFaultText, visualPreview} from './display.js';

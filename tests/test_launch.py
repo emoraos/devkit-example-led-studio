@@ -1,3 +1,5 @@
+# File version: 0.3.33
+# SPDX-License-Identifier: MIT
 """Exercise the installed producer launcher without a broker or real lamp."""
 
 from contextlib import contextmanager

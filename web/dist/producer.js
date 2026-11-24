@@ -1,3 +1,5 @@
+// File version: 0.3.32
+// SPDX-License-Identifier: MIT
 // Browser transport for the local producer. MQTT credentials stay in Python.
 import {errorText, hasText, t} from './i18n.js';
 

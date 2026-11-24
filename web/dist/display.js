@@ -1,3 +1,5 @@
+// File version: 0.3.32
+// SPDX-License-Identifier: MIT
 import {hasText, t} from './i18n.js';
 import {luminance,RAINBOW_LUMINANCE} from './rainbow.js';
 // Convert LED intensity to screen sRGB, only for display. Never alter MQTT RGB.

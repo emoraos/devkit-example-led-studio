@@ -1,4 +1,6 @@
-"""Transport-independent LED API, producer and GUI."""
+# File version: 0.3.34
+# SPDX-License-Identifier: MIT
+"""Shared LED driver settings and Finnox SDK compatibility helpers."""
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version

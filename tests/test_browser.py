@@ -1,3 +1,5 @@
+# File version: 0.3.32
+# SPDX-License-Identifier: MIT
 """Browser contract tests with synthetic devices and a local static server."""
 
 from functools import partial

@@ -1,8 +1,11 @@
-include LICENSE README.md README.zh-CN.md THIRD_PARTY_NOTICES.md pyproject.toml
+# File version: 0.3.34
+include .gitignore LICENSE README.md README.zh-CN.md THIRD_PARTY_NOTICES.md file_versions.json pyproject.toml
 include launch.py web_server.py web/package.json
 recursive-include web/dist *.html *.css *.js
 recursive-include web/tests *.mjs
 recursive-include tests *.py
+recursive-include examples *.py
+recursive-include tools *.py
 prune build
 prune dist
 global-exclude __pycache__ *.py[cod]

@@ -1,3 +1,5 @@
+// File version: 0.3.32
+// SPDX-License-Identifier: MIT
 const messages = {
   language: ['Language', '语言'],
   connection: ['Finnox connection', 'Finnox 连接'],

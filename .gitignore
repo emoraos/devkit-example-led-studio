@@ -1,3 +1,4 @@
+# File version: 0.3.32
 .venv/
 __pycache__/
 .pytest_cache/

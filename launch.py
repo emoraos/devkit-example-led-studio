@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# File version: 0.3.33
+# SPDX-License-Identifier: MIT
 """LED Studio producer: connect to Finnox device management over public MQTT."""
 import argparse
 import os
