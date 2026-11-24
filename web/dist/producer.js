@@ -1,0 +1,248 @@
+// Browser transport for the local producer. MQTT credentials stay in Python.
+import {errorText, hasText, t} from './i18n.js';
+
+function resultStatus(status) {
+  return t(hasText(status) ? status : 'unconfirmed');
+}
+
+function describeResult(status, result, commandId) {
+  const original = result?.original_operation?.operation;
+  const ref = original ? t('operation', original) : commandId ? t('command', commandId) : null;
+  return ref ? t('resultRef', status, ref) : status;
+}
+
+export function errorMessage(error) {
+  const cleanup = error?.startup_cleanup;
+  if (!cleanup) return errorText(error);
+  const start = error.result?.result, release = error.release_result;
+  const releaseResult = release?.response?.result;
+  return [
+    errorText(error),
+    t('startCommand') + ' · ' + describeResult(resultStatus(cleanup.start_status), start, start?.command_id || error.request_id),
+    t('releaseCommand') + ' · ' + describeResult(resultStatus(release?.status), releaseResult, release?.command_id || release?.request_id),
+    releaseResult?.output_stopped === true ? t('stopped') : '',
+  ].filter(Boolean).join(' · ');
+}
+
+function stopReadback(stopped, writer) {
+  return [t(stopped === true ? 'stopped' : 'stopUnconfirmed'),
+    t(!writer ? 'controlUnconfirmed' : writer.writer_id === null ? 'controlReleased' : 'controlHeld')].join(' · ');
+}
+
+function shutdownResults(record, writer) {
+  if (!record) return null;
+  const release = record.release;
+  const result = release?.response?.result;
+  const confirmed = release?.status === 'APPLIED' && release.device_applied === true;
+  const label = release?.status === 'APPLIED' && !confirmed ? t('unconfirmed') : resultStatus(release?.status);
+  return {receipt:describeResult(label, result),
+    readback:stopReadback(result?.output_stopped, writer ?? record.writer_readback)};
+}
+
+function routeShutdownResults(loss, release, writer) {
+  if (!loss) return shutdownResults(release, writer);
+  const status = loss.status === 'APPLIED' && !loss.original_operation?.operation ? t('unconfirmed') :
+    loss.status === 'NOT_SENT' ? t('stopNotSent') :
+    loss.status === 'OUTCOME_UNKNOWN' ? t('stopUnknown') : resultStatus(loss.status);
+  let receipt = describeResult(status, loss, loss.command_id);
+  if (release?.release?.status === 'APPLIED' && release.release.device_applied === true && loss.status === 'NOT_SENT')
+    receipt = shutdownResults(release).receipt + ' · ' + receipt;
+  return {receipt, readback:stopReadback(loss.output_stopped, writer ?? loss.writer_readback)};
+}
+
+function localError(code) {
+  return Object.assign(Error(errorText({code})), {code});
+}
+
+export class Producer extends EventTarget {
+  constructor(pageId = globalThis.crypto?.randomUUID?.().replaceAll('-', ''), {previewOnly = false} = {}) {
+    super();
+    this.connected = this.online = this.active = this.claimed = false;
+    this.status = {}; this.capabilities = {}; this.devices = []; this.selected = null;
+    this.revision = this.sequence = this.sent = this.skipped = 0;
+    this.lastAck = {}; this.settings = null; this.stopped = false;
+    this.pageId = pageId;
+    this.pageOwnsWriter = true;
+    if (!previewOnly) this.timer = setInterval(() => this.poll(), 500);
+  }
+  changed() { this.dispatchEvent(new Event('change')); }
+  note(text) { this.dispatchEvent(new CustomEvent('note', {detail:text})); }
+  async api(path, body, exitCause) {
+    const headers = {};
+    const heartbeat = path === 'status' && !this.stopped && !this.stopInFlight && !globalThis.document?.hidden;
+    if (this.pageId && (heartbeat || path === 'start' || path === 'stop')) headers['X-Studio-Page'] = this.pageId;
+    if (exitCause) headers['X-Studio-Exit'] = exitCause;
+    const response = await fetch('/api/' + path, body === undefined ? {cache:'no-store', headers} : {
+      method:'POST', headers:{...headers,'Content-Type':'application/json'}, body:JSON.stringify(body),
+      keepalive:Boolean(exitCause)
+    });
+    const value = await response.json();
+    if (!response.ok) {
+      const error = Error(errorMessage(value.error));
+      error.code = value.error?.code; error.detail = value.error; throw error;
+    }
+    if(value.schema === 'finnox.led.producer/1')this.adopt(value);
+    return value;
+  }
+  adopt(value) {
+    const revision = BigInt(value.snapshot_revision ?? 0);
+    if (revision < (this.snapshotRevision ?? 0n)) return;
+    this.snapshotRevision = revision;
+    const previous = this.selected?.instance_id, reattaching = this.reattachingUid;
+    const previouslyConfigured = Boolean(this.driverSettings);
+    this.service = value.service; this.selected = value.selected; this.devices = value.devices;
+    this.connected = value.service.connected; this.online = value.service.online;
+    this.driverSettings = this.connected && this.online ? value.driver_settings : null;
+    this.reattachingUid = value.reattaching_uid;
+    this.activeControlApi = value.active_control_api === true;
+    this.active = value.active; this.claimed = Boolean(value.claimed);
+    this.writerId = value.writer_id; this.sent = value.sent; this.skipped = value.skipped;
+    this.pageOwnsWriter = value.browser_page === undefined || value.browser_page === this.pageId;
+    this.exitOwner = this.pageOwnsWriter && value.writer_id && this.selected?.instance_id ?
+      {instance_id:this.selected.instance_id, expected_writer_id:value.writer_id} : null;
+    this.capabilities = value.features; this.missing = value.missing;
+    this.settings = value.settings;
+    this.lastAck = value.last_result || {};
+    this.lastCommand = value.last_command || {};
+    const release=this.lastRelease=value.last_release;
+    this.routeShutdown=value.route_shutdown;
+    const stop=this.routeShutdown ?? release, led=this.selected?.led;
+    const sameDevice=stop?.uid && stop.uid===this.selected?.uid && stop.instance_id===this.selected.instance_id &&
+      stop.service_instance===value.service.service_instance && this.connected && this.online;
+    const writer=sameDevice && led ? (led.writer===null ? {writer_id:null} :
+      led.writer?.writer_id ? {writer_id:led.writer.writer_id} : null) : null;
+    this.stopWriter = writer;
+    this.route = value.selected?.network?.access?.current_control_path ?? value.route;
+    this.status = {ready:value.ready, fixture:value.selected?.fixture,
+      light:value.selected?.light, led:value.selected?.led, connection:value.selected?.connection,
+      error:value.error,
+      hardware_online:value.selected?.fixture === false &&
+        (value.selected?.led?.native?.status_valid === true || value.selected?.light?.valid === true)};
+    const verifiedSuccessor=release?.readback_path==='verified_wireless_route' &&
+      previous===release.instance_id && this.selected?.instance_id===release.readback?.instance_id;
+    if (this.reattachingUid && !this.ready && !reattaching)
+      this.note('reconnectLamp');
+    else if (this.reattachingUid && this.ready && this.driverSettings && !previouslyConfigured)
+      this.note('rejoined');
+    else if (this.reattachingUid && this.ready && !this.driverSettings &&
+             (!reattaching || previous !== this.selected?.instance_id || previouslyConfigured))
+      this.note('newSettings');
+    else if (!this.reattachingUid && previous && previous !== this.selected?.instance_id && !verifiedSuccessor)
+      this.note('selectionChanged');
+    this.changed();
+  }
+  async connect() {
+    this.stopped = false;
+    await this.api('catalog', {});
+    this.note(null);
+  }
+  async select(deviceId) {
+    await this.api('select', {device_id:deviceId});
+    this.note(null);
+  }
+  async poll() {
+    if (this.polling || this.stopped) return;
+    this.polling = true;
+    try { await this.api('status'); }
+    catch (error) {
+      this.connected = this.active = this.claimed = false;
+      this.driverSettings = null;
+      this.stopWriter = null;
+      this.note(error); this.changed();
+    } finally { this.polling = false; }
+  }
+  get shutdown() { return routeShutdownResults(this.routeShutdown, this.lastRelease, this.stopWriter); }
+  get ready() { return this.connected && this.online && this.status.ready === true; }
+  get otherOwner() {
+    return Boolean(this.status.led?.writer && (!this.pageOwnsWriter ||
+      this.status.led.writer.writer_id !== this.writerId));
+  }
+  supports(mode) { return this.capabilities[mode] === true; }
+  get mode() {
+    const mode = this.driverSettings?.effective?.mode;
+    return mode === 'frame' ? 'canvas' : mode === 'effect' ? 'effect' : null;
+  }
+  async effectCommand(path, body) {
+    const writer = this.writerId, admission = this.driverSettings;
+    const previous = this.effectInFlight;
+    if (path === 'update') this.latestEffectUpdate = body;
+    const command = (async () => {
+      if (previous) await previous.catch(() => {});
+      const delay = (this.effectReadyAt ?? 0) - performance.now();
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(delay)));
+      if (path === 'update' && this.latestEffectUpdate !== body) return;
+      if (!this.active || !this.pageOwnsWriter || this.stopInFlight || !this.ready || writer !== this.writerId ||
+          admission?.revision !== this.driverSettings?.revision)
+        throw localError('NO_WRITER');
+      try { return await this.api(path, body); }
+      finally { this.effectReadyAt = performance.now() + admission.effective.period_us / 1000; }
+    })();
+    this.effectInFlight = command;
+    try { return await command; }
+    finally { if (this.effectInFlight === command) this.effectInFlight = null; }
+  }
+  async start(settings) {
+    if (!this.ready) throw localError('DEVICE_UNAVAILABLE');
+    if (!this.supports(this.mode)) throw localError('LED_SETTINGS_NOT_ACTIVE');
+    this.starting = this.mode;
+    this.changed();
+    try {
+      await this.api('start', {settings, instance_id:this.selected.instance_id,
+        settings_revision:this.driverSettings.revision});
+      if (this.active && this.starting === 'effect')
+        this.effectReadyAt = performance.now() + this.driverSettings.effective.period_us / 1000;
+      this.revision++;
+    } finally {
+      this.starting = null;
+      this.changed();
+    }
+  }
+  async update(settings) {
+    if (!this.active) { this.settings = {...settings}; this.changed(); return; }
+    if (!this.pageOwnsWriter || this.stopInFlight) return;
+    if (!this.ready || !this.supports(this.mode)) throw localError('LED_SETTINGS_CHANGED');
+    const body = {settings, instance_id:this.selected.instance_id,
+      settings_revision:this.driverSettings.revision,
+      expected_writer_id:this.writerId ?? undefined};
+    if (this.mode === 'effect') await this.effectCommand('update', body);
+    else await this.api('update', body);
+    this.revision++;
+  }
+  frame(rgb) {
+    if (!(this.ready && this.active && this.claimed && this.pageOwnsWriter && !this.stopInFlight &&
+          this.mode === 'canvas' && this.supports('canvas'))) return false;
+    if (this.frameBusy) { this.skipped++; return false; }
+    this.frameBusy = true;
+    const originalTime = Date.now(), sequence = ++this.sequence;
+    const instanceId = this.selected.instance_id, streamId = this.status.led?.stream_id;
+    this.lastFrame = rgb.slice();
+    this.api('frame', {rgb:[...rgb], sequence:String(sequence), created_at_unix_ms:String(originalTime),
+      instance_id:instanceId, stream_id:streamId}).then(result => {
+      if(this.selected?.instance_id !== instanceId || this.status.led?.stream_id !== streamId)return;
+      if (result.sent !== undefined) this.sent = result.sent;
+      if (result.skipped !== undefined) this.skipped = result.skipped;
+    }).catch(error => {
+      if(!this.active || this.selected?.instance_id !== instanceId || this.status.led?.stream_id !== streamId)return;
+      this.active = false; this.note(error); this.changed();
+    }).finally(() => { this.frameBusy = false; });
+    return true;
+  }
+  async pulse(period_ms, depth_percent) {
+    await this.effectCommand('pulse', {period_ms, depth_percent, instance_id:this.selected.instance_id,
+      expected_writer_id:this.writerId ?? undefined});
+  }
+  async stop(cause = 'click') {
+    if (this.stopInFlight) return this.stopInFlight;
+    if (!this.selected || !this.pageOwnsWriter || (cause !== 'click' && !this.exitOwner)) return;
+    const owner = this.exitOwner ?? {instance_id:this.selected.instance_id};
+    this.stopInFlight = this.api('stop', owner, cause);
+    this.changed();
+    try { return await this.stopInFlight; }
+    finally { this.stopInFlight = null; this.changed(); }
+  }
+  disconnect() {
+    this.stopped = true;
+    clearInterval(this.timer);
+    if (this.exitOwner) void this.stop('pagehide').catch(()=>{});
+  }
+}

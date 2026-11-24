@@ -1,0 +1,8 @@
+include LICENSE README.md README.zh-CN.md THIRD_PARTY_NOTICES.md pyproject.toml
+include launch.py web_server.py web/package.json
+recursive-include web/dist *.html *.css *.js
+recursive-include web/tests *.mjs
+recursive-include tests *.py
+prune build
+prune dist
+global-exclude __pycache__ *.py[cod]

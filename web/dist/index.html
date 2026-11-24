@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LED Studio</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body><div class="shell">
+  <header>
+    <h1>LED Studio</h1>
+    <div class="connection-status">
+      <span id="broker-badge" class="badge"></span>
+      <span id="device-badge" class="badge"></span>
+      <label class="language"><span class="sr-only" data-i18n="language"></span>
+        <select id="language"><option value="en" lang="en">English</option><option value="zh-CN" lang="zh-CN">简体中文</option></select>
+      </label>
+    </div>
+  </header>
+  <section id="connection" class="connection panel" data-i18n-aria="connection">
+    <label class="light-name"><span data-i18n="lamp"></span><select id="light"></select></label>
+    <button id="connect" class="secondary" data-i18n="refresh"></button>
+  </section>
+  <main>
+    <aside class="settings panel">
+      <h2 data-i18n="controls"></h2>
+      <label class="range-label"><span data-i18n="brightness"></span><output id="brightness-value">128 / 255</output>
+        <input id="brightness" type="range" min="0" max="255" value="128">
+      </label>
+      <div id="effect-controls" hidden>
+        <label><span data-i18n="effect"></span><select id="effect">
+          <option value="solid" data-i18n="solid"></option><option value="breath" data-i18n="breath"></option>
+          <option value="chase" data-i18n="chase"></option><option value="gradient" data-i18n="gradient"></option>
+          <option value="wave" data-i18n="wave"></option><option value="off" data-i18n="fadeOff"></option>
+        </select></label>
+        <div class="two-col">
+          <label><span data-i18n="primaryColor"></span><input id="color" type="color" value="#ff641e"></label>
+          <label><span data-i18n="secondaryColor"></span><input id="color2" type="color" value="#0064ff"></label>
+          <label><span data-i18n="effectPeriod"></span><input id="period" type="number" min="300" max="65535" value="2000"></label>
+          <label><span data-i18n="transition"></span><input id="transition" type="number" min="0" max="10000" value="1000"></label>
+          <label><span data-i18n="direction"></span><select id="direction"><option value="1">1 → 64</option><option value="-1">64 → 1</option></select></label>
+          <label><span data-i18n="form"></span><input id="form" type="number" min="1" max="16" value="8"></label>
+        </div>
+        <label class="checkbox"><input id="keep-phase" type="checkbox" checked><span data-i18n="keepPhase"></span></label>
+      </div>
+      <div id="comet-controls">
+        <label class="range-label"><span data-i18n="diameter"></span><output id="diameter-value">4 px</output><input id="diameter" type="range" min="1" max="24" step="1" value="4"></label>
+        <label class="range-label"><span data-i18n="wavelength"></span><output id="wavelength-value">128 px</output><input id="wavelength" type="range" min="64" max="512" step="16" value="128"></label>
+        <label class="range-label"><span data-i18n="colorPeriod"></span><output id="color-period-value">0.60 s</output><input id="color-period" type="range" min="0.3" max="8" step="0.05" value="0.60"></label>
+        <label class="range-label"><span data-i18n="decay"></span><output id="decay-value">0.85 s</output><input id="decay" type="range" min="0.1" max="3" step="0.05" value="0.85"></label>
+        <div class="brush-actions"><label class="checkbox"><input id="orbit" type="checkbox"><span data-i18n="autodraw"></span></label>
+          <button id="clear" class="secondary" data-i18n="clear"></button></div>
+      </div>
+    </aside>
+    <section class="drawing panel">
+      <div class="section-title"><div><h2 id="canvas-title"></h2><p id="canvas-caption"></p></div><span class="live-dot" id="live"></span></div>
+      <div class="canvas-wrap"><canvas id="drawing" width="640" height="640" data-i18n-aria="canvasAria"></canvas></div>
+      <div class="canvas-footer" id="coordinates">X — · Y —</div>
+      <div id="output-actions" class="output-actions">
+        <button id="start" class="primary" disabled data-i18n="start"></button>
+        <button id="stop" class="danger" disabled data-i18n="stop"></button>
+        <button id="apply" class="secondary" data-i18n="apply"></button>
+      </div>
+      <p id="output-state"></p>
+      <section id="shutdown-status" hidden data-i18n-aria="shutdown">
+        <dl class="metrics">
+          <div><dt data-i18n="stopResult"></dt><dd id="shutdown-receipt"></dd></div>
+          <div><dt data-i18n="stopReadback"></dt><dd id="shutdown-readback"></dd></div>
+        </dl>
+      </section>
+      <p id="output-fault" role="status" hidden></p>
+      <p id="notice" role="status" aria-live="polite"></p>
+    </section>
+    <aside class="monitor">
+      <section class="panel">
+        <h2 data-i18n="matrix"></h2>
+        <canvas id="matrix" width="256" height="256" data-i18n-aria="matrix"></canvas>
+        <p id="pixel-level"></p>
+        <p id="preview-note"></p>
+      </section>
+      <section id="device-status" class="panel">
+        <h2 data-i18n="deviceStatus"></h2>
+        <dl class="metrics">
+          <div><dt data-i18n="mode"></dt><dd id="driver-mode">—</dd></div>
+          <div><dt data-i18n="rate"></dt><dd id="driver-fps">—</dd></div>
+          <div><dt data-i18n="battery"></dt><dd id="battery-percent">—</dd></div>
+          <div><dt data-i18n="owner"></dt><dd id="owner">—</dd></div>
+        </dl>
+        <p id="mode-note"></p>
+        <details>
+          <summary data-i18n="diagnostics"></summary>
+          <dl class="metrics">
+            <div><dt data-i18n="sendPeriod"></dt><dd id="driver-period">—</dd></div>
+            <div id="reservation-row" hidden><dt data-i18n="reservation"></dt><dd id="driver-reservation"></dd></div>
+            <div><dt data-i18n="settingRevision"></dt><dd id="driver-revision">—</dd></div>
+            <div><dt data-i18n="confirmedAt"></dt><dd id="driver-observed">—</dd></div>
+            <div><dt data-i18n="displayRevision"></dt><dd id="revision">—</dd></div>
+            <div><dt data-i18n="mqttFrames"></dt><dd id="sent">—</dd></div>
+            <div><dt data-i18n="serviceAccepted"></dt><dd id="driver-frames">—</dd></div>
+            <div><dt id="driver-frame-label"></dt><dd id="driver-submitted">—</dd></div>
+            <div id="frame-delivery-row" hidden>
+              <dt data-i18n="frameDelivery"></dt>
+              <dd><dl class="metrics">
+                <div><dt data-i18n="lampAccepted"></dt><dd id="lamp-accepted"></dd></div>
+                <div><dt data-i18n="frameReplaced"></dt><dd id="frame-replaced"></dd></div>
+                <div><dt data-i18n="outputProofs"></dt><dd id="output-proofs"></dd></div>
+              </dl></dd>
+            </div>
+            <div><dt data-i18n="pending"></dt><dd id="buffer">—</dd></div>
+            <div><dt data-i18n="receiver"></dt><dd id="mcu-frames">—</dd></div>
+            <div><dt data-i18n="brightnessState"></dt><dd id="mcu-outputs">—</dd></div>
+          </dl>
+        </details>
+      </section>
+      <section id="pulse-controls" class="panel" hidden>
+        <h2 data-i18n="doubleDip"></h2>
+        <div class="two-col"><label><span data-i18n="dipPeriod"></span><input id="pulse-period" type="number" min="300" max="14500" value="500"></label>
+          <label><span data-i18n="dipDepth"></span><input id="pulse-depth" type="number" min="0" max="100" value="50"></label></div>
+        <button id="pulse" class="secondary" disabled data-i18n="applyDip"></button>
+      </section>
+    </aside>
+  </main>
+</div></body>
+</html>

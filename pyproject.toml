@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aibox-led-studio"
+version = "0.3.32"
+description = "Browser LED producer using Finnox device-management MQTT"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "LED Studio contributors"}]
+requires-python = ">=3.11"
+dependencies = ["finnox-sdk>=0.2.14,<0.3", "packaging>=21"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "playwright>=1.50"]
+
+[project.scripts]
+aibox-led-soak = "aibox_led.soak:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# Preserve the existing browser launcher's relative paths without changing code.
+[tool.setuptools.data-files]
+"share/aibox-led-studio" = ["launch.py", "web_server.py", "README.md", "README.zh-CN.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+"share/aibox-led-studio/web/dist" = ["web/dist/*.html", "web/dist/*.css", "web/dist/*.js"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
