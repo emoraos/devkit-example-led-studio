@@ -1,4 +1,4 @@
-// File version: 0.3.32
+// File version: 0.3.35
 // SPDX-License-Identifier: MIT
 import {rainbow,luminance} from './rainbow.js';
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
@@ -89,7 +89,8 @@ export function effectFrame(settings, elapsed) {
   if(effect==='off')return out;
   const light=effect==='breath'?(1-Math.cos(phase*Math.PI*2))/2:1;
   for(let y=0;y<8;y++)for(let x=0;x<8;x++) {
-    const bottom=7-y, physical=bottom*8+(bottom%2?7-x:x);
+    // The first LED is at the lower left. Chain order goes up each column.
+    const physical=x*8+(7-y);
     const spatial=wrap(phase*settings.direction+physical*settings.form/64);
     let value=settings.color, scalar=light;
     if(['chase','gradient','wave'].includes(effect)) {

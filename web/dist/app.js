@@ -1,4 +1,4 @@
-// File version: 0.3.32
+// File version: 0.3.35
 // SPDX-License-Identifier: MIT
 import {errorMessage, Producer} from './producer.js';
 import {Comet, effectFrame, sampleFrame, scaleFrame, softenColors} from './canvas.js';
@@ -49,14 +49,14 @@ const show = value => value == null ? '—' : value.toLocaleString(language());
 function renderStatus() {
   const p=producer, s=p.status, mode=p.mode, supported=p.supports(mode);
   const driver=p.driverSettings, output=driver?.effective, led=s.led?.template ?? s.led;
-  const effectMode = mode === 'effect';
+  const effectMode = p.displayMode === 'effect';
   $('broker-badge').textContent=t(previewOnly ? 'previewOnly' : p.connected && p.online ? 'online' : 'offline');
   $('broker-badge').classList.toggle('good',p.connected && p.online);
   $('device-badge').textContent=t(p.reattachingUid && !p.ready ? 'reconnectLamp' : !p.selected ? 'selectLamp' :
     !s.ready ? 'lampUnreachable' : s.fixture ? 'fixture' : s.hardware_online ? 'lampOnline' : 'statusPending');
   $('device-badge').hidden=previewOnly || !p.online;
   $('device-badge').classList.toggle('good',Boolean(p.ready && s.hardware_online));
-  $('driver-mode').textContent=output ? t(effectMode ? 'effects' : 'frames') : '—';
+  $('driver-mode').textContent=output ? t(mode === 'effect' ? 'effects' : 'frames') : '—';
   $('driver-fps').textContent=output ? show(output.fps)+' Hz' : '—';
   $('driver-period').textContent=output ? show(output.period_us)+' µs' : '—';
   $('reservation-row').hidden=output?.reservation == null;
@@ -103,7 +103,7 @@ function renderStatus() {
   $('start').disabled=!p.ready || p.active || Boolean(p.starting) || !supported || p.otherOwner;
   $('stop').disabled=!p.ready || !p.pageOwnsWriter || p.stopInFlight || !(p.active || p.claimed);
   $('pulse-controls').hidden=!effectMode || !p.capabilities.pulse;
-  $('pulse').disabled=!(p.active && p.pageOwnsWriter && !p.stopInFlight && p.capabilities.pulse && effectMode);
+  $('pulse').disabled=!(p.active && p.pageOwnsWriter && !p.stopInFlight && p.capabilities.pulse && mode === 'effect' && p.ready);
   $('effect-controls').hidden=!effectMode;
   $('comet-controls').hidden=effectMode;
   canvas.classList.toggle('effect-preview',effectMode);
@@ -195,7 +195,7 @@ $('pulse').addEventListener('click',async()=>{
 });
 $('clear').addEventListener('click',()=>comet.clear());
 canvas.addEventListener('pointermove',event=>{
-  if(producer.mode==='effect')return;
+  if(producer.displayMode==='effect')return;
   const rect=canvas.getBoundingClientRect(),x=(event.clientX-rect.left)/rect.width*64,y=(event.clientY-rect.top)/rect.height*64;
   comet.move(x,y); $('coordinates').textContent=`X ${Math.min(63,Math.floor(x)).toString().padStart(2,'0')}   Y ${Math.min(63,Math.floor(y)).toString().padStart(2,'0')}`;
 });
@@ -231,7 +231,7 @@ function drawMatrix(rgb) {
 }
 function draw(now) {
   const dt=Math.max(0,(now-lastTick)/1000);lastTick=now;elapsed+=dt;comet.advance(dt);
-  const current=settings(), mode=producer.mode ?? 'canvas';
+  const current=settings(), mode=producer.displayMode ?? 'canvas';
   if($('orbit').checked&&mode==='canvas')comet.move(31.5+24*Math.cos(elapsed*1.4),31.5+21*Math.sin(elapsed*1.9));
   const rgb=mode==='canvas'?comet.image():null;
   const sourceFrame=mode==='canvas'?softenColors(sampleFrame(rgb,255)):

@@ -1,4 +1,4 @@
-// File version: 0.3.32
+// File version: 0.3.35
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -287,6 +287,63 @@ test('local effect preview has a continuous breathing cycle and explicit off',()
   const s={effect:'breath',period_ms:2000,brightness:128,color:[255,0,0],color2:[0,0,255],direction:1,form:8,palette:'custom'};
   assert.equal(effectFrame(s,0).some(x=>x),false);assert.equal(effectFrame(s,1)[0],128);
   assert.equal(effectFrame({...s,effect:'off'},1).some(x=>x),false);
+});
+
+test('template chase follows the physical columns from the bottom-left corner', () => {
+  const settings = {effect:'chase', period_ms:1000, brightness:255,
+    color:[255,0,0], color2:[255,0,0], direction:1, form:1, palette:'custom'};
+  const lit = (step, direction=1) => Array.from(effectFrame({...settings,direction}, step/64).entries())
+    .filter(([,level]) => level > 0)
+    .map(([channel]) => [(channel/3)%8, Math.floor(channel/24)]);
+  assert.deepEqual([0,1,7,8,56,63,64].map(step => lit(step)), [
+    [[0,7]], [[0,6]], [[0,0]], [[1,7]], [[7,7]], [[7,0]], [[0,7]],
+  ]);
+  assert.deepEqual([0,1,8,9,63].map(step => lit(step,-1)), [
+    [[0,7]], [[7,0]], [[7,7]], [[6,0]], [[0,6]],
+  ]);
+});
+
+test('template layout survives STOP snapshots without supplying command settings', async () => {
+  const previousFetch = globalThis.fetch;
+  const p = new Producer('page', {previewOnly:true});
+  const state = {schema:'finnox.led.producer/1', snapshot_revision:'1',
+    service:{connected:true, online:true, service_instance:'service'},
+    selected:{instance_id:'lamp'}, ready:true, active:true, claimed:true, writer_id:'writer',
+    driver_settings:{revision:'3', effective:{mode:'effect', period_us:40000}},
+    features:{canvas:true, effect:true, pulse:true}};
+  const stopped = {...state, snapshot_revision:'3', driver_settings:null,
+    active:false, claimed:false, writer_id:null};
+  let respond;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, JSON.parse(options.body)]);
+    return new Promise(resolve => { respond = resolve; });
+  };
+  try {
+    p.adopt(state);
+    const stopping = p.stop();
+    p.adopt({...state, snapshot_revision:'2', driver_settings:null});
+    assert.equal(p.mode, null);
+    assert.equal(p.displayMode, 'effect');
+    assert.equal(p.frame(new Uint8Array(192)), false);
+    await assert.rejects(p.pulse(300, 30), {code:'NO_WRITER'});
+    respond({ok:true, json:async () => stopped});
+    await stopping;
+    assert.equal(p.mode, null);
+    assert.equal(p.displayMode, 'effect');
+    await assert.rejects(p.start({brightness:25}), {code:'LED_SETTINGS_NOT_ACTIVE'});
+    assert.deepEqual(calls, [['/api/stop',{instance_id:'lamp',expected_writer_id:'writer'}]]);
+    p.adopt({...state, snapshot_revision:'4', active:false,
+      driver_settings:{revision:'4',effective:{mode:'frame'}}});
+    assert.equal(p.displayMode, 'canvas');
+    p.adopt({...stopped, snapshot_revision:'5', selected:{instance_id:'other'}});
+    assert.equal(p.displayMode, null);
+    p.adopt({...state, snapshot_revision:'6'});
+    p.adopt({...stopped, snapshot_revision:'7', service:{...stopped.service,service_instance:'new'}});
+    assert.equal(p.displayMode, null);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
 });
 
 test('late producer status cannot revive retired driver settings', () => {

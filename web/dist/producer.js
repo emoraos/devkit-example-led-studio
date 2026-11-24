@@ -1,4 +1,4 @@
-// File version: 0.3.32
+// File version: 0.3.35
 // SPDX-License-Identifier: MIT
 // Browser transport for the local producer. MQTT credentials stay in Python.
 import {errorText, hasText, t} from './i18n.js';
@@ -92,9 +92,15 @@ export class Producer extends EventTarget {
     this.snapshotRevision = revision;
     const previous = this.selected?.instance_id, reattaching = this.reattachingUid;
     const previouslyConfigured = Boolean(this.driverSettings);
+    const previousService = this.service?.service_instance;
     this.service = value.service; this.selected = value.selected; this.devices = value.devices;
     this.connected = value.service.connected; this.online = value.service.online;
     this.driverSettings = this.connected && this.online ? value.driver_settings : null;
+    // Keep the chosen layout during STOP and across missing settings for this lamp.
+    // Command admission continues to require the current driver settings.
+    if (previous !== this.selected?.instance_id || previousService !== this.service.service_instance)
+      this.lastDisplayMode = null;
+    if (this.selected?.instance_id && this.mode) this.lastDisplayMode = this.mode;
     this.reattachingUid = value.reattaching_uid;
     this.activeControlApi = value.active_control_api === true;
     this.active = value.active; this.claimed = Boolean(value.claimed);
@@ -164,6 +170,7 @@ export class Producer extends EventTarget {
     const mode = this.driverSettings?.effective?.mode;
     return mode === 'frame' ? 'canvas' : mode === 'effect' ? 'effect' : null;
   }
+  get displayMode() { return this.mode ?? this.lastDisplayMode ?? null; }
   async effectCommand(path, body) {
     const writer = this.writerId, admission = this.driverSettings;
     const previous = this.effectInFlight;
@@ -173,7 +180,8 @@ export class Producer extends EventTarget {
       const delay = (this.effectReadyAt ?? 0) - performance.now();
       if (delay > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(delay)));
       if (path === 'update' && this.latestEffectUpdate !== body) return;
-      if (!this.active || !this.pageOwnsWriter || this.stopInFlight || !this.ready || writer !== this.writerId ||
+      if (!this.active || !this.pageOwnsWriter || this.stopInFlight || !this.ready || this.mode !== 'effect' ||
+          writer !== this.writerId ||
           admission?.revision !== this.driverSettings?.revision)
         throw localError('NO_WRITER');
       try { return await this.api(path, body); }
