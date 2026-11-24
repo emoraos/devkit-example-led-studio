@@ -24,7 +24,7 @@ def main():
     p.add_argument('--require-real', action='store_true', help='Require a real device and an available live LED adapter; refuse fixtures')
     p.add_argument('--allow-fixture', action='store_true', help='Explicit software testing only; permit Finnox fixture devices')
     p.add_argument('--web-port', type=int, default=8080)
-    p.add_argument('--runtime', type=int, default=3600, help='Producer lifetime, 10..86400 seconds')
+    p.add_argument('--runtime', type=int, help='Optional test time limit, 10..86400 seconds')
     p.add_argument('--open-browser', action='store_true')
     args = p.parse_args()
     if args.access is None:
@@ -35,8 +35,10 @@ def main():
         p.error('--require-real 需要明确 --uid 或 --device，不能默认选择灯板')
     if args.require_real and args.allow_fixture:
         p.error('--require-real 与 --allow-fixture 不能同时使用')
-    if not 10 <= args.runtime <= 86400 or not 0 <= args.web_port <= 65535:
-        p.error('runtime 需要10..86400秒，web-port需要0..65535')
+    if args.runtime is not None and not 10 <= args.runtime <= 86400:
+        p.error('--runtime 需要10..86400秒')
+    if not 0 <= args.web_port <= 65535:
+        p.error('--web-port 需要0..65535')
     try:
         from aibox_led import SDK_REQUIREMENT
         from aibox_led.finnox_client import FinnoxClient, FinnoxError
@@ -64,8 +66,8 @@ def main():
             print(f'Finnox gateway：{client.gateway_id}；按 Ctrl+C 退出生产者', flush=True)
             if args.open_browser:
                 webbrowser.open(url)
-            end = time.monotonic() + args.runtime
-            while running and time.monotonic() < end:
+            deadline = None if args.runtime is None else time.monotonic() + args.runtime
+            while running and (deadline is None or time.monotonic() < deadline):
                 http.handle_request()
     except (FinnoxError, OSError, ValueError) as error:
         code = f' [{error.code}]' if isinstance(error, FinnoxError) else ''

@@ -28,7 +28,7 @@ python -m pip install /path/to/finnox_sdk-0.2.18-py3-none-any.whl '.[test]'
 2. 运行 `python launch.py --access /path/to/app-access.json --open-browser`。
 3. 按完整硬件标识选择灯板，点击「开始输出」。结束时点击「关灯」。
 
-可选启动参数包括 `--uid`（完整 24 位十六进制标识）、`--route usb|wireless`（要求当前路径匹配）、`--web-port` 和 `--runtime`（秒）。仅在使用 Finnox 软件仿真设备时指定 `--allow-fixture`。完整参数见 `python launch.py --help`。
+可选启动参数包括 `--uid`（完整 24 位十六进制标识）、`--route usb|wireless`（要求当前路径匹配）和 `--web-port`。启动器会持续运行，直到主动停止。需要限时测试时，可使用 `--runtime` 指定 10 到 86400 秒。仅在使用 Finnox 软件仿真设备时指定 `--allow-fixture`。完整参数见 `python launch.py --help`。
 
 | 模式 | 控件 |
 | --- | --- |

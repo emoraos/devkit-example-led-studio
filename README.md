@@ -28,7 +28,7 @@ python -m pip install /path/to/finnox_sdk-0.2.18-py3-none-any.whl '.[test]'
 2. Run `python launch.py --access /path/to/app-access.json --open-browser`.
 3. Select the lamp by its full hardware ID and click **Start output**. Use **Turn off** when finished.
 
-Optional launcher flags include `--uid` (complete 24-character hexadecimal ID), `--route usb|wireless` (require the current route), `--web-port` and `--runtime` (seconds). Use `--allow-fixture` only for a Finnox software fixture. See `python launch.py --help`.
+Optional launcher flags include `--uid` (complete 24-character hexadecimal ID), `--route usb|wireless` (require the current route) and `--web-port`. The launcher stays up until stopped. For a time-limited test, pass `--runtime` with 10 to 86400 seconds. Use `--allow-fixture` only for a Finnox software fixture. See `python launch.py --help`.
 
 | Mode | Controls |
 | --- | --- |
