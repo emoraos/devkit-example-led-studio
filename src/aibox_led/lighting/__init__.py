@@ -1,6 +1,6 @@
-# File version: 0.3.34
+# File version: 0.3.56
 # SPDX-License-Identifier: MIT
-"""Control a Finnox lamp from Python with or without the Studio page."""
+"""Control an LED Module from Python with or without the LED Studio page."""
 
 from .controller import FinnoxProducer
 from .session import Lamp, open_lamp

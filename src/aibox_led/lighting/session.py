@@ -1,4 +1,4 @@
-# File version: 0.3.34
+# File version: 0.3.56
 # SPDX-License-Identifier: MIT
 """Open a scoped, headless lamp session for common output operations."""
 
@@ -6,31 +6,33 @@ from contextlib import ExitStack, contextmanager
 import re
 import time
 
+from .. import FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE
 from ..connection import FinnoxClient, FinnoxError
 from .controller import FinnoxProducer, _validate_frame
 
 
 class Lamp:
-    """A lamp returned by open_lamp(), using Finnox Device Manager's mode and rate."""
+    """An LED Module session using the frame rate set in EmoraOS Dev Kit Manager."""
 
     def __init__(self, producer):
         self._producer = producer
         self._output = None
         self._sequence = 0
 
-    def _driver(self, state, mode=None):
+    def _driver(self, state):
         driver = state["driver_settings"]
+        if not driver and state.get("frame_settings_required"):
+            raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
         if not driver:
-            raise FinnoxError("LED_SETTINGS_NOT_ACTIVE", "Apply output settings in Finnox Device Manager")
-        if mode and driver["effective"]["mode"] != mode:
-            raise FinnoxError("LED_SETTINGS_MODE_MISMATCH", f"Apply {mode} mode in Finnox Device Manager")
+            raise FinnoxError("LED_SETTINGS_NOT_ACTIVE", "Apply full-frame settings in EmoraOS Dev Kit Manager")
         return driver
 
-    def _start(self, mode, settings):
+    def _start(self):
         state = self._producer.snapshot()
-        driver = self._driver(state, mode)
+        driver = self._driver(state)
         instance = state["selected"]["instance_id"]
-        self._output = self._producer.start(settings, instance, settings_revision=driver["revision"])
+        self._output = self._producer.start({"brightness": 255}, instance,
+                                           settings_revision=driver["revision"])
         self._sequence = 0
 
     @property
@@ -39,30 +41,10 @@ class Lamp:
         state = self._output or self._producer.snapshot()
         return self._driver(state)["effective"]["period_us"]
 
-    def solid(self, color, *, brightness=24):
-        """Set a solid #RRGGBB color using the current on-device effect mode.
+    def _retired_output(self, *args, **kwargs):
+        raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
 
-        Args:
-            color: RGB color in #RRGGBB notation.
-            brightness: Lamp brightness as an integer from 0 to 255.
-
-        Raises:
-            FinnoxError: The selected device, writer or solid effect is unavailable.
-        """
-        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-            raise FinnoxError("INVALID_ARGUMENT", "Color must use #RRGGBB notation")
-        channels = list(bytes.fromhex(color[1:]))
-        artwork = dict(effect="solid", color=channels, color2=[0, 0, 0], brightness=brightness,
-                       period_ms=1000, transition_ms=0, direction=1, form=8, keep_phase=False)
-        if self._output is None:
-            self._start("effect", artwork)
-        else:
-            state = self._output
-            driver = self._driver(state, "effect")
-            self._output = self._producer.update(
-                artwork, state["selected"]["instance_id"], settings_revision=driver["revision"],
-                expected_writer_id=state["writer_id"],
-            )
+    solid = effect = double_dip = _retired_output
 
     def frame(self, rgb):
         """Submit one 8 × 8 frame and return the original queue receipt.
@@ -80,9 +62,9 @@ class Lamp:
             raise FinnoxError("INVALID_FRAME", "Frame must contain 192 RGB channels") from error
         if self._output is None:
             _validate_frame(channels)
-            self._start("frame", {"brightness": 255})
+            self._start()
         state = self._output
-        self._driver(state, "frame")
+        self._driver(state)
         target = state["selected"]
         sequence = self._sequence
         self._sequence += 1
@@ -106,7 +88,7 @@ class Lamp:
 
 @contextmanager
 def open_lamp(access_file, uid, *, route=None, allow_fixture=False):
-    """Open one Finnox lamp and close its writer and connection on scope exit.
+    """Open one LED Module and close its writer and connection on scope exit.
 
     Args:
         access_file: Path to the exported Finnox operator access JSON.
@@ -115,11 +97,11 @@ def open_lamp(access_file, uid, *, route=None, allow_fixture=False):
         allow_fixture: Explicit opt-in for a software fixture.
 
     Yields:
-        Lamp bound to the chosen Finnox device.
+        Lamp bound to the selected LED Module.
 
     Raises:
         ValueError: The hardware UID or requested route is invalid.
-        FinnoxError: The service, lamp or route is unavailable.
+        FinnoxError: The service, LED Module or route is unavailable.
     """
     if not isinstance(uid, str) or not re.fullmatch(r"[0-9a-fA-F]{24}", uid):
         raise ValueError("uid must contain 24 hexadecimal characters")

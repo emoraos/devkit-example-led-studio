@@ -1,14 +1,20 @@
-# File version: 0.3.34
+# File version: 0.3.58
 # SPDX-License-Identifier: MIT
-"""Shared LED driver settings and Finnox SDK compatibility helpers."""
+"""Shared LED driver settings and EmoraOS Dev Kit Manager Python SDK compatibility helpers."""
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
-SDK_REQUIREMENT = ">=0.2.14,<0.3"
+# The SDK reconnects by itself (D11), keeps objects through a short offline (D5) and
+# numbers writes <session>:<seq> with emoraos_manager._ids.RequestIds (D6).
+SDK_DISTRIBUTION = "emoraos-manager"
+SDK_PRODUCT_NAME = "EmoraOS Dev Kit Manager Python SDK"
+SDK_REQUIREMENT = ">=0.4,<0.5"
 _SDK_VERSIONS = SpecifierSet(SDK_REQUIREMENT)
-PERIODIC_TEMPLATE_SCHEMA = "finnox.led.template_admission/1"
 LED_SETTINGS_SCHEMA = "finnox.led.settings/1"
+FRAME_RATES = (25, 50)
+FRAME_ONLY_CODE = 'LED_TEMPLATE_REMOVED'
+FRAME_ONLY_MESSAGE = '仅支持 25 或 50 Hz 全画面。请在 EmoraOS Dev Kit Manager 应用全画面设置。'
 
 
 def sdk_supports(installed):
@@ -19,19 +25,6 @@ def sdk_supports(installed):
     except InvalidVersion:
         return False
     return value in _SDK_VERSIONS
-
-
-def template_queue_capacity(device):
-    capacity = (device.get("led_profile") or {}).get("template_queue_capacity")
-    return capacity if type(capacity) is int and capacity > 0 else None
-
-
-def periodic_template_available(device, path):
-    profile = (device.get("led_profile") or {}).get("periodic_template_admission")
-    current = ((device.get("network") or {}).get("access") or {}).get("current_control_path")
-    return (path in ("usb", "wireless") and current == path and device.get("fixture") is False
-            and isinstance(profile, dict) and profile.get("schema") == PERIODIC_TEMPLATE_SCHEMA
-            and isinstance(profile.get("routes"), list) and path in profile["routes"])
 
 
 def unsigned(value):
@@ -63,10 +56,10 @@ def active_driver_settings(device):
     if not 0 < unsigned(revision) <= unsigned(raw['revision']):
         return None
     mode, fps, period = output.get('mode'), output.get('fps'), output.get('period_us')
-    if (mode not in ('frame', 'effect') or type(fps) is not int or fps not in (2, 10, 25, 50)
-            or (mode == 'frame' and fps not in (25, 50))
+    if (mode != 'frame' or type(fps) is not int or fps not in FRAME_RATES
             or type(period) is not int or period != (1_000_000 + fps - 1) // fps):
         return None
+    effective = {key: output[key] for key in ('mode', 'fps', 'period_us', 'reservation')}
     return dict(schema=LED_SETTINGS_SCHEMA, state='active', instance_id=raw['instance_id'],
                 revision=str(revision), observed_at_unix_ms=str(raw['observed_at_unix_ms']), scope=scope,
-                effective={key: output[key] for key in ('mode', 'fps', 'period_us', 'reservation')})
+                effective=effective)

@@ -1,22 +1,74 @@
-# File version: 0.3.34
+# File version: 0.3.58
 # SPDX-License-Identifier: MIT
 """Discover Finnox lamps and manage connections through the public SDK.
 
 Creating a client connects to the Finnox service. Device operations,
-request results, leases and frame numbering use the Finnox SDK.
+request results, leases and frame numbering use the EmoraOS Dev Kit Manager Python SDK.
 """
 from __future__ import annotations
 
 import copy
 from importlib.metadata import PackageNotFoundError, version
-from inspect import Parameter, signature
 from pathlib import Path
 import time
 
-from finnox import Client, FinnoxError as SDKError, Led
-from finnox.session import LedControl
+from emoraos_manager import Client, FinnoxError as SDKError, Led
 
-from .. import SDK_REQUIREMENT, active_driver_settings, sdk_supports
+from .. import (FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE, SDK_DISTRIBUTION, SDK_PRODUCT_NAME,
+                SDK_REQUIREMENT, active_driver_settings, sdk_supports)
+
+
+ADAPTER_DETAILS_PENDING = 'LED_ADAPTER_DETAILS_UNCONFIRMED'
+ADAPTER_DETAILS_MESSAGE = 'LED Studio 正在重新读取 LED Module 的控制能力。确认后即可开始输出。'
+
+
+def is_real_lamp(device):
+    return (device.get('fixture') is False and 'actuator' in (device.get('roles') or ())
+            and (device.get('led_profile') or {}).get('id') == 'finnox.led/1')
+
+
+def adapter_details_pending(device):
+    """A compact catalog row identifies a real lamp but grants no control capability."""
+    return (device.get('details_omitted') is True and 'led_profile' not in device
+            and device.get('fixture') is False and device.get('category') == 'light'
+            and 'actuator' in (device.get('roles') or ())
+            and any(op.get('id') in ('led.control', 'led.status.get') for op in device.get('operations', ())))
+
+
+def has_wireless_route_status(access):
+    """Identify the service contract by field presence, including explicit null."""
+    return 'control_block_reason' in access or 'wireless_receiver' in access
+
+
+def confirmed_control_route(access):
+    mode_and_path = access.get('mode'), access.get('current_control_path')
+    return access.get('business_ready') is True and mode_and_path in (('wired', 'usb'), ('wireless', 'wireless'))
+
+
+def wireless_output_blocker(lamp, receivers):
+    """Infer a route hint for Finnox releases without the receiver contract."""
+    network = lamp.get('network') or {}
+    access = network.get('access') or {}
+    if (network.get('schema') != 'finnox.network.view/1' or not lamp.get('enabled', True)
+            or has_wireless_route_status(access)
+            or access.get('mode') != 'wireless' or access.get('mode_saved') is not True
+            or access.get('current_control_path') != 'none' or access.get('business_ready') is not False):
+        return None
+    membership = network.get('membership') or {}
+    joined = membership.get('state') == 'joined'
+    owner = membership.get('host_uid') if joined else None
+    network_id = membership.get('network_id') if joined else None
+    if owner and any(host['uid'] == owner and host.get('connection', {}).get('reason') == 'USB_RECONNECTING'
+                     for host in receivers):
+        return 'receiver_reconnecting'
+    connected = [host for host in receivers if host.get('connection', {}).get('state') == 'connected']
+    if not connected:
+        return 'receiver_unavailable'
+    host_networks = [(host.get('network') or {}).get('host') or {} for host in connected]
+    if network_id and all(host.get('uid') and host.get('network_id') and host['network_id'] != network_id
+                          for host in host_networks):
+        return 'different_network'
+    return None
 
 
 WIRELESS_BINDING_FIELDS = ("uid", "host_uid", "host_instance_id", "network_id", "slot",
@@ -47,6 +99,7 @@ class FinnoxError(RuntimeError):
         self.readback = None
         self.startup_cleanup = None
         self.retained_writer = None
+        self.retry_after_us = None
 
     def public(self):
         """Return a JSON-compatible error for presentation or logging."""
@@ -63,6 +116,8 @@ class FinnoxError(RuntimeError):
             value["next_step"] = self.next_step
         if self.retained_writer:
             value["retained_writer_id"] = self.retained_writer
+        if self.retry_after_us is not None:
+            value['retry_after_us'] = self.retry_after_us
         return value
 
 
@@ -108,23 +163,13 @@ class FinnoxClient:
                 access file does not grant operator scope.
         """
         try:
-            installed = version('finnox-sdk')
+            installed = version(SDK_DISTRIBUTION)
         except PackageNotFoundError:
             installed = None
         if not sdk_supports(installed):
-            raise FinnoxError('SDK_VERSION', f'需要 HOST 交付的 finnox-sdk {SDK_REQUIREMENT}')
+            raise FinnoxError('SDK_VERSION', f'需要 {SDK_PRODUCT_NAME}（{SDK_DISTRIBUTION}{SDK_REQUIREMENT}）')
         self.sdk_version = installed
         self.active_control_api = callable(getattr(Led, 'read_settings', None))
-        self.template_queue_api = all(callable(getattr(LedControl, method, None))
-                                      for method in ("submit_effect", "read_effect"))
-        self.periodic_template_api = (callable(getattr(LedControl, "submit_admitted_template", None))
-                                      and callable(getattr(Led, "read_template_admission", None)))
-        self.periodic_template_schedule_api = False
-        if self.periodic_template_api:
-            parameters = signature(LedControl.submit_admitted_template).parameters
-            self.periodic_template_schedule_api = all(
-                name in parameters and parameters[name].kind is Parameter.KEYWORD_ONLY
-                for name in ("source_slot", "scheduled_at_unix_ms"))
         path = Path(access_file).expanduser()
         self.sdk = invoke(Client, path, timeout=connect_timeout, allow_fixture=allow_fixture)
         self.closed = False
@@ -153,8 +198,21 @@ class FinnoxClient:
     def catalog(self):
         """Return the current LED actuator entries, including device and boot identity."""
         devices = invoke(self.sdk.devices)
-        return [d.raw for d in devices if "actuator" in d.roles
-                and any(name.startswith(("led.", "light.")) for name in d.operations)]
+        receivers = [d.raw for d in devices if not d.fixture and d.enabled
+                     and ("receiver" in d.roles or "gateway" in d.roles)]
+        lamps = []
+        for device in devices:
+            if 'actuator' not in device.roles:
+                continue
+            lamp = device.raw
+            if is_real_lamp(lamp):
+                blocker = wireless_output_blocker(lamp, receivers)
+                if blocker:
+                    lamp['studio_output_route_blocker'] = blocker
+            elif not any(name.startswith(('led.', 'light.')) for name in device.operations):
+                continue
+            lamps.append(lamp)
+        return lamps
 
     def led(self, target):
         current = self._selected.get(target["id"])
@@ -179,11 +237,15 @@ class FinnoxClient:
 
     def active_control(self, target, admission, *, route):
         if not self.active_control_api:
-            raise FinnoxError('LED_SETTINGS_SDK_UNAVAILABLE', '当前 Finnox SDK 未提供按驱动设置申请灯光控制权的接口')
+            raise FinnoxError('LED_SETTINGS_SDK_UNAVAILABLE', f'当前 {SDK_PRODUCT_NAME} 未提供按驱动设置申请灯光控制权的接口')
         handle = self.led(target)
         # The admission-aware SDK refreshes this public DeviceInfo when it
         # constructs the context and binds that revision to configure.
         context = invoke(handle.control, lease_ms=5000, route=route)
+        if adapter_details_pending(handle.info.raw):
+            raise FinnoxError(ADAPTER_DETAILS_PENDING, ADAPTER_DETAILS_MESSAGE)
+        if context.mode != 'frame':
+            raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
         if active_driver_settings(handle.info.raw) != admission:
             raise FinnoxError('LED_SETTINGS_CHANGED', '申请控制权时读到的生效设置已改变，请重新开始')
         return context
@@ -205,17 +267,17 @@ class FinnoxClient:
 
         lookup = getattr(self.sdk, "host", None)
         if not binding or not callable(lookup):
-            raise FinnoxError("WIRELESS_READBACK_UNAVAILABLE", "缺少原无线绑定或接收机读取能力")
+            raise FinnoxError("WIRELESS_READBACK_UNAVAILABLE", "缺少原无线绑定或 2.4G 接收机 读取能力")
         host = invoke(lookup, prior["host_uid"], timeout=remaining())
         if (host.info.raw.get("fixture") is not False
                 or (reselect_receiver and host.info.raw.get("uid") != prior["host_uid"])
                 or (not reselect_receiver and host.info.instance_id != prior["host_instance_id"])):
-            raise FinnoxError("RECEIVER_CHANGED", "原接收机实例已改变")
+            raise FinnoxError("RECEIVER_CHANGED", "原 2.4G 接收机 实例已改变")
         if reselect_receiver:
             binding = wireless_binding({**prior, "host_instance_id":host.info.instance_id})
         connect = getattr(host, "connect_wireless_led", None)
         if not callable(connect):
-            raise FinnoxError("WIRELESS_READBACK_UNAVAILABLE", "当前 SDK 不支持核验无线灯板路线")
+            raise FinnoxError("WIRELESS_READBACK_UNAVAILABLE", "当前 SDK 不支持核验 LED Module 的无线控制路径")
         transaction = invoke(connect, prior["uid"], timeout=remaining())
         invoke(transaction.result.raise_for_status)
         reply = transaction.raw.get("result") or {}
@@ -223,11 +285,11 @@ class FinnoxClient:
         peer = route.get("rf_peer_epoch")
         if (not transaction.completed or transaction.result.service_instance != service or not instance or not peer
                 or wireless_binding(route) != binding):
-            raise FinnoxError("WIRELESS_BINDING_CHANGED", "当前无线绑定或灯板启动代与原关断不符")
+            raise FinnoxError("WIRELESS_BINDING_CHANGED", "当前无线绑定或 LED Module 的启动代与原关断不符")
 
         led = invoke(self.sdk.led, prior["uid"], timeout=remaining())
         if led.info.instance_id != instance or led.info.raw.get("fixture") is not False:
-            raise FinnoxError("STALE_DEVICE", "当前灯板实例与经接收机核验的实例不符")
+            raise FinnoxError("STALE_DEVICE", "当前 LED Module 实例与经 2.4G 接收机 核验的实例不符")
         status = invoke(led.read_status, timeout=remaining())
         current = invoke(led.refresh, timeout=remaining()).raw
         network = current.get("network") or {}
@@ -248,7 +310,7 @@ class FinnoxClient:
                 or stamp.get("clock_domain") != "device_boot_ms"
                 or str(status_route.get("boot")) != binding[-1] or str(original.get("boot")) != binding[-1]
                 or str(stamp.get("boot")) != binding[-1]):
-            raise FinnoxError("WIRELESS_READBACK_MISMATCH", "状态读回与已核验的无线灯板不符", result=status.result.raw)
+            raise FinnoxError("WIRELESS_READBACK_MISMATCH", "状态读回与已核验的无线 LED Module 不符", result=status.result.raw)
         facts.pop("output", None)
         evidence = dict(uid=prior["uid"], instance_id=instance, service_instance=service,
                         route="wireless", status_valid=True, status=facts,

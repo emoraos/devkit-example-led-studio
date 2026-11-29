@@ -1,4 +1,4 @@
-// File version: 0.3.32
+// File version: 0.3.37
 // SPDX-License-Identifier: MIT
 import {hasText, t} from './i18n.js';
 import {luminance,RAINBOW_LUMINANCE} from './rainbow.js';
@@ -16,12 +16,39 @@ export function displayFrame(rgb,transfer='linear') {
   return Uint8ClampedArray.from(rgb,value=>displayLevel(value,transfer));
 }
 
+// Percentage format unchanged (D4 does not adopt LS-05). A reading the service
+// marks stale, or a valid one older than max_age_ms, is "out of date" rather
+// than "unknown"; never-observed, invalid or future readings stay unknown.
 export function batteryPercent(battery, now=Date.now()) {
   const percent=battery?.percent, observed=Number(battery?.observed_at_unix_ms);
   const age=now-observed, ttl=battery?.max_age_ms;
-  return battery?.valid===true && Number.isInteger(percent) && percent>=0 && percent<=100 &&
-    Number.isSafeInteger(observed) && observed>0 && Number.isFinite(ttl) && age>=0 && age<=ttl
-    ? `${percent}%` : t('unknown');
+  const seen=Number.isSafeInteger(observed) && observed>0 && Number.isFinite(ttl);
+  if (battery?.valid===true && Number.isInteger(percent) && percent>=0 && percent<=100 && seen && age>=0 && age<=ttl)
+    return `${percent}%`;
+  return battery?.level==='stale' || (battery?.valid===true && seen && age>ttl) ? t('battery.stale') : t('unknown');
+}
+
+// Control-row label key, or null for "—". A lamp that is selected but not ready
+// has no claimable writer: "Awaiting settings" would point at Device Manager
+// although the settings are still applied (LS-11).
+export function ownerKey(producer, supported) {
+  if (producer.claimed && producer.pageOwnsWriter) return 'thisStudio';
+  if (producer.selected && !producer.ready && !producer.otherOwner) return null;
+  return producer.otherOwner ? 'otherStudio' : supported ? 'available' : 'awaitingSettings';
+}
+
+// Device badge key. producer.linkState comes from connection-state.js (D4):
+// no route -> "Not connected"; a route younger than 3 s -> "Checking connection
+// stability". Other reasons a lamp is not ready (disabled, wrong route, missing
+// capability) stay "Lamp unavailable" and take precedence over the 3 s wait.
+export function lampBadge(producer, status) {
+  if (producer.reattachingUid && !producer.ready) return 'reconnectLamp';
+  if (!producer.selected) return 'selectLamp';
+  const link = producer.linkState ?? 'disconnected';
+  if (link === 'disconnected') return 'net.notConnected';
+  if (!status.ready) return 'lampUnreachable';
+  if (link === 'confirming') return 'net.confirming';
+  return status.fixture ? 'fixture' : status.hardware_online ? 'lampOnline' : 'statusPending';
 }
 
 function count(value) {

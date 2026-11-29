@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- File version: 0.3.36 -->
+<!-- File version: 0.3.55 -->
 <!-- SPDX-License-Identifier: MIT -->
 <html lang="en">
 <head>
@@ -31,22 +31,6 @@
       <label class="range-label"><span data-i18n="brightness"></span><output id="brightness-value">128 / 255</output>
         <input id="brightness" type="range" min="0" max="255" value="128">
       </label>
-      <div id="effect-controls" hidden>
-        <label><span data-i18n="effect"></span><select id="effect">
-          <option value="solid" data-i18n="solid"></option><option value="breath" data-i18n="breath"></option>
-          <option value="chase" data-i18n="chase"></option><option value="gradient" data-i18n="gradient"></option>
-          <option value="wave" data-i18n="wave"></option><option value="off" data-i18n="fadeOff"></option>
-        </select></label>
-        <div class="two-col">
-          <label><span data-i18n="primaryColor"></span><input id="color" type="color" value="#ff641e"></label>
-          <label><span data-i18n="secondaryColor"></span><input id="color2" type="color" value="#0064ff"></label>
-          <label><span data-i18n="effectPeriod"></span><input id="period" type="number" min="300" max="65535" value="2000"></label>
-          <label><span data-i18n="transition"></span><input id="transition" type="number" min="0" max="10000" value="1000"></label>
-          <label><span data-i18n="direction"></span><select id="direction"><option value="1">1 → 64</option><option value="-1">64 → 1</option></select></label>
-          <label><span data-i18n="form"></span><input id="form" type="number" min="1" max="16" value="8"></label>
-        </div>
-        <label class="checkbox"><input id="keep-phase" type="checkbox" checked><span data-i18n="keepPhase"></span></label>
-      </div>
       <div id="comet-controls">
         <label class="range-label"><span data-i18n="diameter"></span><output id="diameter-value">4 px</output><input id="diameter" type="range" min="1" max="24" step="1" value="4"></label>
         <label class="range-label"><span data-i18n="wavelength"></span><output id="wavelength-value">128 px</output><input id="wavelength" type="range" min="64" max="512" step="16" value="128"></label>
@@ -61,13 +45,14 @@
       <div class="canvas-wrap"><canvas id="drawing" width="640" height="640" data-i18n-aria="canvasAria"></canvas></div>
       <div class="canvas-footer" id="coordinates">X — · Y —</div>
       <div id="output-actions" class="output-actions">
-        <button id="start" class="primary" disabled data-i18n="start"></button>
+        <button id="start" class="primary" disabled aria-describedby="mode-note" data-i18n="start"></button>
         <button id="stop" class="danger" disabled data-i18n="stop"></button>
-        <button id="apply" class="secondary" data-i18n="apply"></button>
       </div>
+      <p id="mode-note" role="status"></p>
       <p id="output-state"></p>
       <section id="shutdown-status" hidden data-i18n-aria="shutdown">
         <dl class="metrics">
+          <div id="shutdown-start-row" hidden><dt data-i18n="startCommand"></dt><dd id="shutdown-start-receipt"></dd></div>
           <div><dt data-i18n="stopResult"></dt><dd id="shutdown-receipt"></dd></div>
           <div><dt data-i18n="stopReadback"></dt><dd id="shutdown-readback"></dd></div>
         </dl>
@@ -86,11 +71,10 @@
         <h2 data-i18n="deviceStatus"></h2>
         <dl class="metrics">
           <div><dt data-i18n="mode"></dt><dd id="driver-mode">—</dd></div>
-          <div><dt data-i18n="rate"></dt><dd id="driver-fps">—</dd></div>
+          <div><dt id="driver-rate-label"></dt><dd id="driver-fps">—</dd></div>
           <div><dt data-i18n="battery"></dt><dd id="battery-percent">—</dd></div>
           <div><dt data-i18n="owner"></dt><dd id="owner">—</dd></div>
         </dl>
-        <p id="mode-note"></p>
         <details>
           <summary data-i18n="diagnostics"></summary>
           <dl class="metrics">
@@ -99,7 +83,6 @@
             <div><dt data-i18n="settingRevision"></dt><dd id="driver-revision">—</dd></div>
             <div><dt data-i18n="confirmedAt"></dt><dd id="driver-observed">—</dd></div>
             <div><dt data-i18n="displayRevision"></dt><dd id="revision">—</dd></div>
-            <div id="first-template-row" hidden><dt data-i18n="firstTemplateResult"></dt><dd id="first-template-receipt"></dd></div>
             <div><dt data-i18n="mqttFrames"></dt><dd id="sent">—</dd></div>
             <div><dt data-i18n="serviceAccepted"></dt><dd id="driver-frames">—</dd></div>
             <div><dt id="driver-frame-label"></dt><dd id="driver-submitted">—</dd></div>
@@ -116,12 +99,6 @@
             <div><dt data-i18n="brightnessState"></dt><dd id="mcu-outputs">—</dd></div>
           </dl>
         </details>
-      </section>
-      <section id="pulse-controls" class="panel" hidden>
-        <h2 data-i18n="doubleDip"></h2>
-        <div class="two-col"><label><span data-i18n="dipPeriod"></span><input id="pulse-period" type="number" min="300" max="14500" value="500"></label>
-          <label><span data-i18n="dipDepth"></span><input id="pulse-depth" type="number" min="0" max="100" value="50"></label></div>
-        <button id="pulse" class="secondary" disabled data-i18n="applyDip"></button>
       </section>
     </aside>
   </main>

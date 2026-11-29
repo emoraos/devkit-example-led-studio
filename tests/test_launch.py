@@ -1,4 +1,4 @@
-# File version: 0.3.33
+# File version: 0.3.58
 # SPDX-License-Identifier: MIT
 """Exercise the installed producer launcher without a broker or real lamp."""
 
@@ -27,7 +27,8 @@ def run_launcher(monkeypatch):
                 pass
 
         class Producer:
-            def __init__(self, client, device, *, uid, route, require_real):
+            def __init__(self, client, device, *, uid, route, require_real, allow_waiting_route):
+                assert allow_waiting_route
                 self.route = route
 
             def close(self):
@@ -48,9 +49,9 @@ def run_launcher(monkeypatch):
 
         monkeypatch.setattr(launch, 'time', SimpleNamespace(monotonic=lambda: now))
         monkeypatch.setattr(launch.signal, 'signal', handlers.__setitem__)
-        monkeypatch.setitem(sys.modules, 'aibox_led.finnox_client',
+        monkeypatch.setitem(sys.modules, 'aibox_led.connection',
                             SimpleNamespace(FinnoxClient=Client, FinnoxError=LookupError))
-        monkeypatch.setitem(sys.modules, 'aibox_led.finnox_producer',
+        monkeypatch.setitem(sys.modules, 'aibox_led.lighting',
                             SimpleNamespace(FinnoxProducer=Producer))
         monkeypatch.setitem(sys.modules, 'web_server', SimpleNamespace(server=server))
         argv = ['launch.py', '--access', 'app-access.json', '--device', 'lamp', '--route', route]
@@ -74,3 +75,15 @@ def test_normal_session_survives_one_hour_and_can_reopen(run_launcher, route):
 
 def test_explicit_runtime_stops_at_deadline(run_launcher):
     assert run_launcher('usb', [0, 9, 10], timeout=10) == [0, 9]
+
+
+def test_launcher_explains_missing_manager_sdk(monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['launch.py', '--access', 'app-access.json'])
+    monkeypatch.setitem(sys.modules, 'emoraos_manager', None)
+    monkeypatch.delitem(sys.modules, 'aibox_led.connection', raising=False)
+    monkeypatch.delitem(sys.modules, 'aibox_led.connection.client', raising=False)
+
+    assert launch.main() == 1
+    stderr = capsys.readouterr().err
+    assert 'EmoraOS Dev Kit Manager Python SDK' in stderr
+    assert 'emoraos-manager' in stderr

@@ -1,11 +1,11 @@
-// File version: 0.3.36
+// File version: 0.3.56
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setLanguage, t, hasText, errorText} from '../dist/i18n.js';
 import {readFileSync} from 'node:fs';
-import {Comet,effectFrame,sampleFrame,scaleFrame,softenColors} from '../dist/canvas.js';
-import {batteryPercent,displayLevel,displayFrame,frameDelivery,nativeOutputStatus,outputFaultText,pwmLevel,visualPreview} from '../dist/display.js';
+import {Comet,sampleFrame,scaleFrame,softenColors} from '../dist/canvas.js';
+import {batteryPercent,displayLevel,displayFrame,frameDelivery,lampBadge,nativeOutputStatus,outputFaultText,ownerKey,pwmLevel,visualPreview} from '../dist/display.js';
 
 setLanguage('zh-CN');
 
@@ -15,11 +15,41 @@ test('battery shows a fresh percentage and never substitutes voltage',()=>{
   assert.equal(batteryPercent({...sample,percent:0},11000),'0%');
   assert.equal(batteryPercent({...sample,percent:null},11000),'未知');
   assert.equal(batteryPercent({...sample,valid:false},11000),'未知');
-  assert.equal(batteryPercent(sample,25001),'未知');
+  assert.equal(batteryPercent(sample,25001),'电量待更新');
+  assert.equal(batteryPercent({...sample,valid:false,level:'stale'},11000),'电量待更新');
+  assert.equal(batteryPercent({valid:false,level:'unknown',observed_at_unix_ms:null,max_age_ms:15000},11000),'未知');
   assert.equal(batteryPercent(sample,9999),'未知');
+  setLanguage('en');
+  assert.equal(batteryPercent(sample,25001),'Battery reading out of date');
+  setLanguage('zh-CN');
 });
 import {rainbow,luminance,RAINBOW_LUMINANCE} from '../dist/rainbow.js';
-import {errorMessage, firstTemplateReceipt, Producer} from '../dist/producer.js';
+import {errorMessage, outputRouteStatus, Producer} from '../dist/producer.js';
+import {CONFIRM_MS, LOSS_GRACE_MS, connectionState} from '../dist/connection-state.js';
+
+test('selected lamp route status uses service facts even when legacy signals disagree', () => {
+  const access = {mode:'wireless', mode_saved:true, current_control_path:'none', business_ready:false};
+  const selected = {connection:{via_device_id:'wrong-host'}, studio_output_route_blocker:'different_network',
+    network:{access}};
+  assert.deepEqual(outputRouteStatus(selected), {notice:'wirelessDifferentNetwork', receiverId:'wrong-host'});
+  access.wireless_receiver = {state:'not_ready', device_id:'bound-host'};
+  access.control_block_reason = 'receiver_unavailable';
+  assert.deepEqual(outputRouteStatus(selected), {notice:'wirelessReceiverNotReady', receiverId:'bound-host'});
+  access.control_block_reason = 'receiver_reconnecting';
+  access.wireless_receiver.state = 'reconnecting';
+  assert.equal(outputRouteStatus(selected).notice, 'wirelessReceiverReconnecting');
+  access.control_block_reason = 'different_network';
+  access.wireless_receiver = {state:'unknown', device_id:null};
+  assert.equal(outputRouteStatus(selected).notice, 'wirelessDifferentNetwork');
+  assert.equal(outputRouteStatus(selected).receiverId, null);
+  for (const reason of ['unknown', null, 'future_status']) {
+    access.control_block_reason = reason;
+    assert.equal(outputRouteStatus(selected).notice, 'controlRouteUnknown');
+  }
+  access.mode = 'unknown';
+  access.last_verified_mode = {mode:'wireless', mode_saved:true, observed_at_unix_ms:'19', boot:'23'};
+  assert.equal(outputRouteStatus(selected).notice, 'controlModeUnverified');
+});
 
 test('display pipeline keeps missing, lower-bound, zero and output counts distinct', () => {
   assert.deepEqual(frameDelivery({accepted:'10',device_applied:'9'}), {received:'未知',replaced:'未知',output:'未知'});
@@ -49,7 +79,7 @@ test('startup and electrical refresh do not confirm a new user frame', () => {
     counters:{driver_submitted:'99', slave_mcu_admitted_lower_bound:'0', physical_output:'0'}};
   assert.equal(nativeOutputStatus(submitted), '驱动已提交画面 · 当前输出待确认');
   submitted.counters.slave_mcu_admitted_lower_bound = '1';
-  assert.equal(nativeOutputStatus(submitted), '灯板已接纳画面 · 当前输出待确认');
+  assert.equal(nativeOutputStatus(submitted), 'LED Module 已接纳画面 · 当前输出待确认');
   assert.equal(nativeOutputStatus({...submitted,...led,physical_output_verified:true}), '已确认画面输出');
 });
 
@@ -59,8 +89,8 @@ test('native start exposes pending state before a normal response and clears it 
   const state={schema:'finnox.led.producer/1',service:{connected:true,online:true},ready:true,
     selected:{instance_id:'lamp',fixture:false},features:{effect:true,canvas:true},active:false};
   try {
-    for (const mode of ['effect', 'canvas']) {
-      state.driver_settings={effective:{mode:mode==='canvas'?'frame':'effect',period_us:40000},revision:'3'};
+    for (const mode of ['rejected', 'canvas']) {
+      state.driver_settings={effective:{mode:'frame',fps:25,period_us:40_000},revision:'3'};
       const p=new Producer();p.adopt(state);
       let settle;
       globalThis.fetch=(url,body)=>{
@@ -69,11 +99,11 @@ test('native start exposes pending state before a normal response and clears it 
         return new Promise(resolve=>{settle=resolve;});
       };
       const starting=p.start({brightness:128});
-      assert.equal(p.starting,mode);
+      assert.equal(p.starting,'canvas');
       assert.equal(p.active,false);
-      settle(mode==='effect' ? {ok:false,json:async()=>({error:{code:'LED_DEVICE_BUSY'}})} :
+      settle(mode==='rejected' ? {ok:false,json:async()=>({error:{code:'LED_DEVICE_BUSY'}})} :
         {ok:true,json:async()=>({...state, settings:{brightness:128},active:true})});
-      if(mode==='effect')await assert.rejects(starting,/LED_DEVICE_BUSY/);
+      if(mode==='rejected')await assert.rejects(starting,/LED_DEVICE_BUSY/);
       else await starting;
       assert.equal(p.starting,null);
       assert.equal(p.active,mode==='canvas');
@@ -169,7 +199,7 @@ test('Finnox output needs an explicit device and never restarts after route reco
   const timer=globalThis.setInterval,previous=globalThis.fetch;
   globalThis.setInterval=()=>0;
   const state={schema:'finnox.led.producer/1',service:{connected:true,online:true,service_instance:'service_1'},
-    devices:[],selected:null,ready:false,active:false,features:{effect:true,canvas:false},settings:null};
+    devices:[],selected:null,ready:false,active:false,features:{canvas:true},settings:null};
   const calls=[];
   globalThis.fetch=async(url,options)=>{
     calls.push(url);
@@ -180,7 +210,7 @@ test('Finnox output needs an explicit device and never restarts after route reco
     const p=new Producer();await p.connect();assert.equal(p.ready,false);
     await assert.rejects(()=>p.start({brightness:128}));
     state.selected={id:'simulation-lamp',instance_id:'route_1',fixture:true};
-    state.ready=true;state.driver_settings={effective:{mode:'effect'},revision:'1'};
+    state.ready=true;state.driver_settings={effective:{mode:'frame', fps:25, period_us:40_000},revision:'1'};
     await p.poll();await p.start({brightness:128});
     assert.equal(p.active,true);assert.equal(p.claimed,false);
     state.ready=state.active=false;await p.poll();assert.equal(p.active,false);
@@ -283,123 +313,20 @@ test('0..255 LED levels are screen-encoded, half brightness remains visible, bla
   const raw=new Uint8Array([0,16,128]);assert.deepEqual([...displayFrame(raw)],[0,71,188]);
   assert.deepEqual([...raw],[0,16,128]);
 });
-test('local effect preview has a continuous breathing cycle and explicit off',()=>{
-  const s={effect:'breath',period_ms:2000,brightness:128,color:[255,0,0],color2:[0,0,255],direction:1,form:8,palette:'custom'};
-  assert.equal(effectFrame(s,0).some(x=>x),false);assert.equal(effectFrame(s,1)[0],128);
-  assert.equal(effectFrame({...s,effect:'off'},1).some(x=>x),false);
-});
-
-test('template chase follows the physical columns from the bottom-left corner', () => {
-  const settings = {effect:'chase', period_ms:1000, brightness:255,
-    color:[255,0,0], color2:[255,0,0], direction:1, form:1, palette:'custom'};
-  const lit = (step, direction=1) => Array.from(effectFrame({...settings,direction}, step/64).entries())
-    .filter(([,level]) => level > 0)
-    .map(([channel]) => [(channel/3)%8, Math.floor(channel/24)]);
-  assert.deepEqual([0,1,7,8,56,63,64].map(step => lit(step)), [
-    [[0,7]], [[0,6]], [[0,0]], [[1,7]], [[7,7]], [[7,0]], [[0,7]],
-  ]);
-  assert.deepEqual([0,1,8,9,63].map(step => lit(step,-1)), [
-    [[0,7]], [[7,0]], [[7,7]], [[6,0]], [[0,6]],
-  ]);
-});
-
-function templateSession(overrides = {}) {
+function frameSession(overrides = {}) {
   return {schema:'finnox.led.producer/1', snapshot_revision:'1',
     service:{connected:true, online:true, service_instance:'service'},
     selected:{instance_id:'lamp', uid:'112233445566778899AABBCC', fixture:false},
     ready:true, active:false, claimed:false, writer_id:null,
     driver_settings:{instance_id:'lamp', state:'active', revision:'3',
-      effective:{mode:'effect', period_us:1000}},
+      effective:{mode:'frame', fps:25, period_us:40_000}},
     features:{canvas:true, effect:true, pulse:true}, ...overrides};
 }
-
-test('START uses the latest input and live edits keep the initial template receipt', async () => {
-  const previousFetch = globalThis.fetch;
-  const p = new Producer('page', {previewOnly:true});
-  const state = templateSession();
-  const session = {...state, snapshot_revision:'2', active:true, claimed:true,
-    browser_page:'page', writer_id:'writer'};
-  const first = {instance_id:'lamp', settings_revision:'3', requested_artwork:{brightness:31},
-    receipt:{status:'APPLIED',device_applied:true,fixture:false,request_id:'start-request',
-      original_operation:{operation:'24'}}};
-  let respond;
-  const calls = [];
-  globalThis.fetch = async (url, options) => {
-    const body = JSON.parse(options.body);
-    calls.push([url, body]);
-    if (url === '/api/start') return new Promise(resolve => { respond = resolve; });
-    return {ok:true, json:async () => ({...session, snapshot_revision:String(calls.length+1),
-      settings:body.settings, first_template:first, last_command:{request_id:'another-request'}})};
-  };
-  try {
-    p.adopt(state);
-    await p.update({brightness:14});
-    assert.deepEqual(calls, []);
-    const start = p.start({brightness:31});
-    const obsolete = p.update({brightness:72});
-    const latest = p.update({brightness:90});
-    respond({ok:true, json:async () => ({...session, settings:first.requested_artwork, first_template:first})});
-    await Promise.all([start, obsolete, latest]);
-    await p.update({brightness:90});
-    await p.update({brightness:125});
-    assert.deepEqual(calls, [
-      ['/api/start',{settings:{brightness:31},instance_id:'lamp',settings_revision:'3'}],
-      ['/api/update',{settings:{brightness:90},instance_id:'lamp',settings_revision:'3',expected_writer_id:'writer'}],
-      ['/api/update',{settings:{brightness:125},instance_id:'lamp',settings_revision:'3',expected_writer_id:'writer'}],
-    ]);
-    assert.deepEqual(p.firstTemplate, first);
-    assert.match(firstTemplateReceipt(first), /已执行.*24/);
-    assert.match(firstTemplateReceipt({receipt:{status:'APPLIED',command_id:'via-host'}}), /未确认.*via-host/);
-    assert.equal(firstTemplateReceipt({receipt:{status:'APPLIED',fixture:true}}), t('simulatedOutput'));
-  } finally { globalThis.fetch = previousFetch; }
-});
-
-test('template layout survives STOP and generation changes until a confirmed mode replaces it', async () => {
-  const previousFetch = globalThis.fetch;
-  const p = new Producer('page', {previewOnly:true});
-  const state = templateSession({active:true, claimed:true, writer_id:'writer'});
-  const successor = templateSession({snapshot_revision:'5', service:{...state.service,service_instance:'new'},
-    selected:{...state.selected,uid:state.selected.uid.toLowerCase(),instance_id:'replacement'}});
-  const frameSettings = {...state.driver_settings, revision:'4', effective:{mode:'frame'}};
-  let respond;
-  const calls = [];
-  globalThis.fetch = async (url, options) => {
-    calls.push([url, JSON.parse(options.body)]);
-    return new Promise(resolve => { respond = resolve; });
-  };
-  try {
-    p.adopt(state);
-    const stopping = p.stop();
-    p.adopt({...state, snapshot_revision:'2', selected:null, ready:false, driver_settings:null});
-    assert.equal(p.mode, null);
-    assert.equal(p.displayMode, 'effect');
-    assert.equal(p.frame(new Uint8Array(192)), false);
-    respond({ok:true, json:async () => templateSession({snapshot_revision:'3', driver_settings:null})});
-    await stopping;
-    assert.equal(p.displayMode, 'effect');
-    await assert.rejects(p.start({brightness:25}), {code:'LED_SETTINGS_NOT_ACTIVE'});
-    p.adopt({...successor, driver_settings:frameSettings});
-    assert.equal(p.mode, null);
-    assert.equal(p.displayMode, 'effect');
-    await assert.rejects(p.start({brightness:25}), {code:'LED_SETTINGS_NOT_ACTIVE'});
-    p.adopt({...successor, snapshot_revision:'6',
-      driver_settings:{...frameSettings, instance_id:'replacement', state:'draft'}});
-    assert.equal(p.mode, null);
-    assert.equal(p.displayMode, 'effect');
-    p.adopt({...successor, snapshot_revision:'7', driver_settings:{...frameSettings, instance_id:'replacement'}});
-    assert.equal(p.mode, 'canvas');
-    assert.equal(p.displayMode, 'canvas');
-    p.adopt({...successor, snapshot_revision:'8', selected:{instance_id:'other',uid:'2233445566778899AABBCCDD'},
-      driver_settings:null});
-    assert.equal(p.displayMode, null);
-    assert.deepEqual(calls, [['/api/stop',{instance_id:'lamp',expected_writer_id:'writer'}]]);
-  } finally { globalThis.fetch = previousFetch; }
-});
 
 test('page exit during START releases its late writer and suppresses pending edits', async () => {
   const previousFetch = globalThis.fetch;
   const p = new Producer('page', {previewOnly:true});
-  const state = templateSession();
+  const state = frameSession();
   const active = {...state, snapshot_revision:'2', active:true, claimed:true,
     browser_page:'page', writer_id:'writer'};
   let finishStart;
@@ -431,11 +358,11 @@ test('page exit during START releases its late writer and suppresses pending edi
 test('closing an already active page sends its STOP without touching another page writer', async () => {
   const previousFetch = globalThis.fetch;
   const p = new Producer('page', {previewOnly:true});
-  const state = templateSession({active:true, claimed:true, writer_id:'writer'});
+  const state = frameSession({active:true, claimed:true, writer_id:'writer'});
   const calls = [];
   globalThis.fetch = async (url, options) => {
     calls.push([url, options]);
-    return {ok:true, json:async () => templateSession({snapshot_revision:'2'})};
+    return {ok:true, json:async () => frameSession({snapshot_revision:'2'})};
   };
   try {
     p.adopt({...state, browser_page:'another-page'});
@@ -459,7 +386,7 @@ test('late producer status cannot revive retired driver settings', () => {
     const p = new Producer();
     const online = {snapshot_revision:'10000000000000001', service:{connected:true,online:true},
       selected:{instance_id:'lamp'}, ready:true, active:true, claimed:true,
-      driver_settings:{revision:'5', effective:{mode:'frame',period_us:40000}}, features:{canvas:true}};
+      driver_settings:{revision:'5', effective:{mode:'frame',fps:25,period_us:40000}}, features:{canvas:true}};
     p.adopt(online);
     p.adopt({...online, snapshot_revision:'10000000000000002', active:false, claimed:false, driver_settings:null});
     p.adopt(online);
@@ -471,13 +398,206 @@ test('late producer status cannot revive retired driver settings', () => {
   }
 });
 
+test('runtime start rejections keep their meaning instead of asking to re-apply settings', () => {
+  setLanguage('zh-CN');
+  try {
+    assert.equal(errorText({code:'LED_SETTINGS_RF_PLAN_EXPIRED'}), t('resultRef', t('rfPlanExpired'), 'LED_SETTINGS_RF_PLAN_EXPIRED'));
+    assert.equal(t('rfPlanExpired'), '无线预约已超时，未应用新设置。请确认 LED Module 在线后重试。');
+    assert.equal(errorText({code:'LED_SETTINGS_PLAN_TIMEOUT'}), t('resultRef', t('rfTimeout'), 'LED_SETTINGS_PLAN_TIMEOUT'));
+    assert.equal(errorText({code:'LED_CONNECTION_LOST'}), t('resultRef', t('studio.lampDisconnected'), 'LED_CONNECTION_LOST'));
+    assert.equal(t('studio.lampDisconnected'), 'LED Module 连接已中断，输出已停止。重新连接后请重新开始输出。');
+    setLanguage('en');
+    assert.equal(t('rfPlanExpired'), 'The wireless reservation timed out before the settings took effect. Check that the LED Module is online, then try again.');
+    assert.equal(t('studio.lampDisconnected'), 'The LED Module disconnected and output stopped. Start output again after the LED Module reconnects.');
+    setLanguage('zh-CN');
+    for (const code of ['LED_SETTINGS_ROUTE_UNAVAILABLE', 'LED_SETTINGS_RF_NOT_READY'])
+      assert.equal(errorText({code}), t('resultRef', t('routePending'), code));
+    assert.equal(errorText({code:'LED_SETTINGS_BUSY'}), t('resultRef', t('busyError'), 'LED_SETTINGS_BUSY'));
+    assert.equal(errorText({code:'LED_SETTINGS_STALE'}), t('resultRef', t('settingsChanged'), 'LED_SETTINGS_STALE'));
+    assert.equal(errorText({code:'LED_SETTINGS_NOT_ACTIVE'}), t('resultRef', t('settingsUnavailable'), 'LED_SETTINGS_NOT_ACTIVE'));
+    assert.equal(errorText({code:'LED_SETTINGS_NEW_FUTURE_CODE'}), t('resultRef', t('requestError'), 'LED_SETTINGS_NEW_FUTURE_CODE'));
+  } finally { setLanguage('zh-CN'); }
+});
+
+test('device badge follows the D4 connection state', () => {
+  const selected = {selected:{id:'led'}, ready:false, reattachingUid:null, linkState:'disconnected'};
+  assert.equal(lampBadge(selected, {ready:false}), 'net.notConnected');
+  assert.equal(lampBadge({...selected, linkState:undefined}, {ready:false}), 'net.notConnected');
+  assert.equal(lampBadge({...selected, linkState:'confirming'}, {ready:false}), 'lampUnreachable');
+  assert.equal(lampBadge({...selected, linkState:'online'}, {ready:false}), 'lampUnreachable');
+  assert.equal(lampBadge({...selected, ready:true, linkState:'confirming'}, {ready:true, fixture:false, hardware_online:true}), 'net.confirming');
+  assert.equal(lampBadge({...selected, ready:true, linkState:'online'}, {ready:true, fixture:false, hardware_online:true}), 'lampOnline');
+  assert.equal(lampBadge({...selected, ready:true, linkState:'online'}, {ready:true, fixture:true}), 'fixture');
+  assert.equal(lampBadge({...selected, reattachingUid:'U'}, {ready:false}), 'reconnectLamp');
+  assert.equal(lampBadge({...selected, selected:null}, {ready:false}), 'selectLamp');
+  setLanguage('zh-CN');
+  assert.equal(t('net.notConnected'), '未连接');
+  assert.equal(t('net.confirming'), '正在确认连接稳定性');
+  setLanguage('en');
+  assert.equal(t('net.notConnected'), 'Not connected');
+  assert.equal(t('net.confirming'), 'Checking connection stability');
+  setLanguage('zh-CN');
+});
+
+test('connection state: no route or unknown is disconnected; a route is confirmed after 3 s', () => {
+  const memory = new Map();
+  const row = {id:'led', instance_id:'i1', connection:{state:'connected'},
+    network:{membership:{state:'joined'}, access:{mode:'wireless', current_control_path:'wireless'}}};
+  assert.equal(CONFIRM_MS, 3000);
+  assert.equal(connectionState(null, 0, memory), 'disconnected');
+  for (const state of ['unknown', 'paired', 'disconnected', 'unreachable', undefined])
+    assert.equal(connectionState({...row, connection:{state}}, 0, memory), 'disconnected', String(state));
+  assert.equal(connectionState({...row, network:{...row.network, access:{mode:'wireless', current_control_path:'none'}}}, 0, memory), 'disconnected');
+  // A wireless member seen only through USB has no business route.
+  assert.equal(connectionState({...row, network:{...row.network, access:{mode:'wireless', current_control_path:'usb'}}}, 0, memory), 'disconnected');
+  assert.equal(connectionState(row, 10_000, memory), 'confirming');
+  assert.equal(connectionState(row, 12_999, memory), 'confirming');
+  assert.equal(connectionState(row, 13_000, memory), 'online');
+  assert.equal(connectionState({...row, connection:{state:'unknown'}}, 14_000, memory), 'confirming'); // R25 grace
+  assert.equal(connectionState(row, 14_500, memory), 'confirming');       // loss resets the 3 s
+  assert.equal(connectionState(row, 17_500, memory), 'online');
+  assert.equal(connectionState({...row, instance_id:'i2'}, 18_000, memory), 'confirming');  // replug
+  const usb = {...row, network:{membership:null, access:{mode:'wired', current_control_path:'usb'}}};
+  assert.equal(connectionState(usb, 30_000, memory), 'confirming');       // new route
+  assert.equal(connectionState(usb, 33_000, memory), 'online');
+  const fixture = {id:'sim', fixture:true, connection:{state:'connected'}};  // no network view
+  assert.equal(connectionState(fixture, 0, memory), 'confirming');
+  assert.equal(connectionState(fixture, 3_000, memory), 'online');
+});
+
+test('connection state turns a 2 s route flap into a steady label', () => {
+  // .21 capture (desktop D-07): 45 samples 2 s apart; O = connected wireless route.
+  const flaps = 'OOPOOOPPPPPPOOOPPPOOOPPPPPPPPPPOOPPPOOOOOOOOP';
+  const on = {id:'led', instance_id:'i1', connection:{state:'connected'}, network:{access:{current_control_path:'wireless'}}};
+  const off = {...on, connection:{state:'unknown'}};
+  const memory = new Map();
+  const labels = [...flaps].map((c, i) => connectionState(c === 'O' ? on : off, i * 2000, memory));
+  const changes = values => values.filter((v, i) => i && v !== values[i - 1]).length;
+  // r2 D4 alone gave ccdccoddddddccodddccoddddddddddccdddccooooood (未连接 edges 11);
+  // the R25 5 s loss grace keeps "未连接" to the two outages longer than 5 s.
+  assert.equal(labels.map(v => v[0]).join(''), 'cccccocccdddccocccccocccdddddddcccccccooooooc');
+  assert.equal(changes([...flaps]), 11);
+  assert.equal(changes(labels), 12);
+  assert.equal(changes(labels.map(v => v === 'online')), 8);   // "online" only after 3 s of route
+  assert.equal(changes(labels.map(v => v === 'disconnected')), 4);
+  assert.equal(labels.filter(v => v === 'online').length, 9);
+});
+
+test('connection state R25: a lost route is "checking" for 5 s before "not connected"', () => {
+  assert.equal(LOSS_GRACE_MS, 5000);
+  const memory = new Map();
+  const on = {id:'led', instance_id:'i1', connection:{state:'connected'}, network:{access:{current_control_path:'wireless'}}};
+  const off = {...on, connection:{state:'disconnected'}};
+  assert.equal(connectionState(off, 0, memory), 'disconnected');      // never seen with a route: at once
+  assert.equal(connectionState(off, 9_000, memory), 'disconnected');
+  assert.equal(connectionState(on, 10_000, memory), 'confirming');
+  assert.equal(connectionState(on, 13_000, memory), 'online');
+  assert.equal(connectionState(off, 14_000, memory), 'confirming');   // loss starts the grace
+  assert.equal(connectionState(off, 18_999, memory), 'confirming');
+  assert.equal(connectionState(off, 19_000, memory), 'disconnected'); // 5 s after the loss
+  assert.equal(connectionState(off, 20_000, memory), 'disconnected');
+  assert.equal(connectionState(on, 21_000, memory), 'confirming');
+  assert.equal(connectionState(off, 22_000, memory), 'confirming');   // lost inside the 3 s: new grace
+  assert.equal(connectionState(on, 25_000, memory), 'confirming');
+  assert.equal(connectionState(on, 28_000, memory), 'online');
+  assert.equal(connectionState(off, 30_000, memory), 'confirming');
+  assert.equal(connectionState(off, 29_000, memory), 'disconnected'); // clock went backwards: no grace
+});
+
+test('connection state discards history on rollback at first loss and during confirmation', () => {
+  const memory = new Map();
+  const on = {id:'led', instance_id:'i1', connection:{state:'connected'}};
+  const off = {...on, connection:{state:'unknown'}};
+  const observations = [
+    [on, 10_000, 'confirming'],
+    [on, 13_000, 'online'],
+    [off, 12_000, 'disconnected'],
+    [off, 14_000, 'disconnected'],
+    [on, 15_000, 'confirming'],
+    [on, 17_999, 'confirming'],
+    [on, 18_000, 'online'],
+    [off, 19_000, 'confirming'],
+    [off, 21_000, 'confirming'],
+    [off, 20_000, 'disconnected'],
+    [off, 22_000, 'disconnected'],
+    [on, 23_000, 'confirming'],
+    [on, 26_000, 'online'],
+    [on, 25_000, 'confirming'],
+    [on, 27_999, 'confirming'],
+    [on, 28_000, 'online'],
+  ];
+  for (const [row, time, expected] of observations)
+    assert.equal(connectionState(row, time, memory), expected, String(time));
+});
+
+test('producer uses monotonic time and keeps controls independent of the label', context => {
+  let clock = 10_000;
+  let wall = 1_000_000;
+  context.mock.method(performance, 'now', () => clock);
+  context.mock.method(Date, 'now', () => wall);
+
+  const producer = new Producer('page', {previewOnly:true});
+  const lamp = {id:'led', uid:'lamp-stable-id', instance_id:'i1', fixture:false,
+    connection:{state:'connected'}, network:{access:{mode:'wired', current_control_path:'usb'}}};
+  const offline = {...lamp, connection:{state:'unknown'}};
+  const state = {schema:'finnox.led.producer/1', service:{connected:true, online:true},
+    ready:true, selected:lamp, features:{canvas:true}, active:false, driver_settings:{
+      instance_id:'i1', state:'active', revision:'3', effective:{mode:'frame', fps:25, period_us:40_000}}};
+  let revision = 0;
+  const snapshot = (at, selected = lamp, ready = true) => {
+    clock = at;
+    producer.adopt({...state, selected, ready, snapshot_revision:String(++revision)});
+  };
+
+  snapshot(10_000);
+  assert.equal(producer.linkState, 'confirming');
+  assert.equal(producer.ready, true);
+  wall -= 60_000;
+  snapshot(13_000);
+  assert.equal(producer.linkState, 'online');
+  snapshot(14_000, offline, false);
+  assert.equal(producer.linkState, 'confirming');
+  assert.equal(producer.ready, false);
+  assert.equal(producer.supports('canvas'), true);
+  assert.equal(producer.frame(new Uint8Array(192)), false);
+
+  wall += 120_000;
+  snapshot(16_000);
+  assert.equal(producer.linkState, 'confirming');
+  assert.equal(producer.ready, true);
+  assert.equal(producer.active, false);
+  snapshot(18_999);
+  assert.equal(producer.linkState, 'confirming');
+  snapshot(19_000);
+  assert.equal(producer.linkState, 'online');
+
+  snapshot(20_000, offline, false);
+  wall -= 120_000;
+  snapshot(24_999, offline, false);
+  assert.equal(producer.linkState, 'confirming');
+  snapshot(25_000, offline, false);
+  assert.equal(producer.linkState, 'disconnected');
+  assert.equal(producer.supports('canvas'), true);
+
+  snapshot(26_000);
+  snapshot(29_000);
+  assert.equal(producer.linkState, 'online');
+  snapshot(30_000, null, false);
+  assert.equal(producer.linkState, 'disconnected');
+  snapshot(31_000, offline, false);
+  assert.equal(producer.linkState, 'disconnected');
+});
+
 test('static and dynamic UI strings are complete in both languages', () => {
   const files = ['index.html', 'app.js', 'display.js', 'producer.js'];
   const keys = new Set();
   for (const file of files) {
     const contents = readFileSync(new URL('../dist/' + file, import.meta.url), 'utf8');
-    for (const [,key] of contents.matchAll(/(?:data-i18n(?:-aria)?="|\bt\(')(\w+)['"]/g)) keys.add(key);
+    for (const [,key] of contents.matchAll(/(?:data-i18n(?:-aria)?="|\bt\(')([\w.]+)['"]/g)) keys.add(key);
   }
+  // Keys chosen by lampBadge() and ownerKey() are passed to t() indirectly.
+  for (const key of ['reconnectLamp', 'selectLamp', 'net.notConnected', 'lampUnreachable', 'net.confirming',
+    'fixture', 'lampOnline', 'statusPending', 'thisStudio', 'otherStudio', 'available', 'awaitingSettings']) keys.add(key);
   try {
     for (const locale of ['en', 'zh-CN']) {
       setLanguage(locale);
@@ -491,5 +611,40 @@ test('static and dynamic UI strings are complete in both languages', () => {
     }
   } finally {
     setLanguage('zh-CN');
+  }
+});
+
+test('control row shows a dash while the selected lamp is unreachable (LS-11)', () => {
+  const lamp = {selected:{id:'led'}, ready:false, otherOwner:false, claimed:false, pageOwnsWriter:true};
+  assert.equal(ownerKey(lamp, false), null);
+  assert.equal(ownerKey(lamp, true), null);
+  assert.equal(ownerKey({...lamp, otherOwner:true}, false), 'otherStudio');
+  assert.equal(ownerKey({...lamp, ready:true}, false), 'awaitingSettings');
+  assert.equal(ownerKey({...lamp, ready:true}, true), 'available');
+  assert.equal(ownerKey({...lamp, ready:true, claimed:true}, true), 'thisStudio');
+  assert.equal(ownerKey({...lamp, selected:null}, false), 'awaitingSettings');
+});
+
+test('SDK 0.3 connection and lease end codes have their own guidance', () => {
+  setLanguage('zh-CN');
+  for (const code of ['CONNECTION_LOST', 'SERVICE_OFFLINE'])
+    assert.equal(errorText({code}), t('resultRef', t('retryDiscovery'), code));
+  for (const code of ['LEASE_EXPIRED', 'RENEW_FAILED', 'INSTANCE_CHANGED'])
+    assert.equal(errorText({code}), t('resultRef', t('writerError'), code));
+});
+
+
+test('older template projections do not expose Start or revive a writer', async () => {
+  const producer = new Producer(undefined, {previewOnly:true});
+  const state = frameSession();
+  for (const path of ['usb', 'wireless']) {
+    const instance = {...state.selected, network:{access:{current_control_path:path}}};
+    producer.adopt({...state, selected:instance, active:true, writer_id:'original',
+      driver_settings:{...state.driver_settings, effective:{mode:'effect', fps:5, period_us:200000}}});
+    assert.equal(producer.frameSettingsRequired, true);
+    assert.equal(producer.mode, null);
+    assert.equal(producer.active, false);
+    assert.equal(producer.exitOwner.expected_writer_id, 'original');
+    await assert.rejects(producer.start({brightness:128}), /LED_SETTINGS_NOT_ACTIVE/);
   }
 });

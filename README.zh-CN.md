@@ -1,19 +1,16 @@
 # LED Studio
 
-<!-- File version: 0.3.36 -->
+<!-- File version: 0.3.59 -->
 
 [English](README.md)
 
-LED Studio 在 64 × 64 画板上绘制图案，向 Finnox 灯板发送 8 × 8 RGB 帧，也可以在灯板上运行灯效。Python 程序和网页共用同一个灯控实现。
+LED Studio 在 64 × 64 画板上绘制图案，向 EmoraOS Dev Kit 的 LED Module 发送 8 × 8 RGB 帧。Python 程序和网页共用同一个灯控实现。
 
 ## 获取源码
 
 安装 Git 和 Python 3.11 或更新版本。需要运行 JavaScript 测试时，再安装 Node.js 20 或更新版本。
 
-```sh
-git clone git@github.com:emoraos/devkit-example-led-studio.git
-cd devkit-example-led-studio
-```
+打开当前发行版提供的 LED Studio 源码目录。构建 EmoraOS Dev Kit Manager 安装包时，使用交付清单固定的 LED Studio 源码提交。LED Studio 0.3.59 使用 EmoraOS Dev Kit Manager Python SDK 0.4 系列。
 
 ## 离线预览
 
@@ -21,21 +18,24 @@ cd devkit-example-led-studio
 python3 -m http.server 8080 --bind 127.0.0.1 --directory web/dist
 ```
 
-打开[离线预览](http://127.0.0.1:8080/?preview=1)。移动鼠标或开启「演示自动轨迹」，画板和 8 × 8 预览会显示动画。此入口无需 SDK、消息代理或灯板。按 Ctrl+C 停止服务。
+打开[离线预览](http://127.0.0.1:8080/?preview=1)。移动鼠标或开启「自动绘制」，画板和 8 × 8 预览会显示动画。此入口无需 SDK、消息代理或 LED Module。按 Ctrl+C 停止服务。
 
 ## 安装实灯控制环境
 
-在 Finnox 设备管理中发现灯板，确认有可用的 USB 或无线控制路径。从开发者包取得公开 Finnox SDK wheel，将 `FINNOX_SDK_WHEEL` 设为其完整路径。若桌面包中的文件名为 `finnox_sdk.whl`，先使用该 SDK 发布时的带版本文件名，例如 `finnox_sdk-0.2.18-py3-none-any.whl`。
+在 EmoraOS Dev Kit Manager 中选择 LED Module，确认 USB 或无线控制路径就绪，然后应用 **25 或 50 Hz 全画面**。导出 **operator** 应用访问 JSON，将 `FINNOX_APP_ACCESS` 设为该文件路径，将 `FINNOX_LED_UID` 设为 LED Module 的完整 24 位十六进制 UID。将访问文件放在源码目录之外。
+
+从开发者包取得带版本号的 EmoraOS Dev Kit Manager Python SDK wheel（`emoraos_manager-*.whl`），将 `EMORAOS_MANAGER_SDK_WHEEL` 设为完整路径。Python 分发名为 `emoraos-manager`，导入名为 `emoraos_manager`。
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "$FINNOX_SDK_WHEEL" '.[test]'
+python -m pip install "$EMORAOS_MANAGER_SDK_WHEEL" '.[test]'
+python -c "from emoraos_manager import Client"
 ```
 
-SDK 支持范围为 `>=0.2.14,<0.3`。在 Finnox 设备管理中应用所需输出模式和频率，导出 **operator** 应用访问 JSON。把 `FINNOX_APP_ACCESS` 设为该文件路径，将 `FINNOX_LED_UID` 设为灯板完整的 24 位十六进制 UID。访问文件放在源码目录之外。
-
 ### 网页
+
+在 EmoraOS Dev Kit Manager 的「示例程序」中打开 LED Studio。也可以在开发者源码目录运行下面的命令。
 
 ```sh
 python launch.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --require-real --open-browser
@@ -43,63 +43,68 @@ python launch.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --require
 
 启动器会打印本机网址。点击「开始输出」，用完后点「关灯」。按 Ctrl+C 结束启动器。`--route usb|wireless` 核对当前控制路径，`--web-port 0` 自动选空闲端口，`--runtime 10..86400` 可按秒限制测试时长。
 
-「开始」会提交表单中的最新模板参数。开始前的编辑仅更新预览，播放中的编辑沿用已有控制权。诊断区的「首条模板回执」会保留开始时的原始回执。关闭标签页会请求释放该页的控制权。如果释放请求未送达，Studio 在连续八秒未收到页面心跳后回收控制权。
+开始前可以在画板上编辑和预览。旧链接与已保存的输出设置均打开画板。如果页面要求应用全画面，请在 EmoraOS Dev Kit Manager 中应用并等待读回，然后点击「开始输出」。
 
-### Python 直接控灯
+完成时点击「关灯」或关闭原控制页，释放该页的 writer。切换标签页或打开另一个 LED Studio 标签页时，控制权仍属于原页。连续八秒没有收到该页心跳时，LED Studio 会释放其 writer。浏览器限制后台计时器可能降低绘画输出速率。断线恢复后，等到设置重新确认，再点击「开始输出」。
 
-先在 Finnox 设备管理中应用「灯板灯效」和适用频率。运行下面的代码，灯板会以低亮度显示琥珀色约一秒，然后关灯。
+### 不打开网页，用 Python 控制
 
-```python
-from os import environ
-from time import sleep
-from aibox_led.lighting import open_lamp
-
-with open_lamp(environ["FINNOX_APP_ACCESS"], environ["FINNOX_LED_UID"]) as lamp:
-    lamp.solid("#ff6400", brightness=24)
-    sleep(1)
-```
-
-也可以直接运行示例脚本。第一条命令前在设备管理中应用「逐帧画面」，第二条命令前应用「灯板灯效」。
+最短 SDK 示例使用 operator 文件和 LED Module 的完整 UID。示例从 `emoraos_manager` 导入 `Client`，按已生效的 25 或 50 Hz 发送约一秒的全画面，并检查原 STOP 回执。
 
 ```sh
-python examples/control_lamp.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --mode frame
+python examples/sdk_frame.py "$FINNOX_APP_ACCESS" "$FINNOX_LED_UID"
 ```
 
-逐帧示例会提交一秒的低亮度琥珀色画面。在 25 Hz 下通常打印 `Frames queued: 25/25` 和 `Stop returned.`。
+viewer 文件用于发现和只读应用。SDK 入队计数表示 MQTT 提交，实际显示通过 LED Module 核对。SDK wheel 请用套件交付方提供的配套版本。 [开发者安装指南](https://developers.finnox.cn/docs/emoraos/install)
+
+需要复用 LED Studio 的 Python 包装时，运行以下示例。
+
+先在 EmoraOS Dev Kit Manager 应用所需的全画面帧率，再按当前路径运行其中一条命令。省略 `--route` 时使用服务报告的当前路径。
 
 ```sh
-python examples/control_lamp.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --mode effect
+python examples/control_lamp.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --route usb
+python examples/control_lamp.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --route wireless
 ```
 
-这次会打印 `Effect submitted: solid` 和 `Stop returned.`。终端显示接口结果。实际显示以灯板或设备输出证据为准。脚本退出时释放当前写入者并关闭 SDK 连接。`--allow-fixture` 用于明确选用的 Finnox 软件夹具。
+脚本发送约一秒的低亮度琥珀色画面，打印排队帧数，然后释放 writer。观察 LED Module 或查看它的输出证据确认实际显示。
 
-## Python 接口
+## Python API
 
-常用操作通过 `aibox_led.lighting` 的 `open_lamp(access_file, uid)` 完成，跟随驱动当前模式和频率。灯效模式调用 `lamp.solid(color, brightness=24)`，逐帧模式调用 `lamp.frame(rgb)`。逐帧返回入队回执，连续发帧按 `lamp.period_us` 给出的微秒间隔发送。可在退出 `with` 前用 `lamp.off()` 提前关灯。出现异常离开 `with` 时也会清理控制权和连接。
+从 `aibox_led.lighting` 导入 `open_lamp(access_file, uid, route=...)`。调用 `lamp.frame(rgb)` 时，按从左上角开始的逐行顺序提供 192 个 0–255 整数 RGB 通道值，发送前将亮度应用到像素。首个有效帧开启当前画面流。按 `lamp.period_us`（微秒）发送后续帧。`lamp.off()` 显式关灯。退出上下文会释放本会话的 writer 并关闭 SDK 连接。
 
-需显式管理实例和写入者时，从 `aibox_led.connection` 导入 `FinnoxClient`、`FinnoxError`，从 `aibox_led.lighting` 导入 `FinnoxProducer`。导入时不会启动服务或连接。原有的 `aibox_led.finnox_client`、`aibox_led.finnox_producer`、`aibox_led.soak` 和 `aibox_led.soak_evidence` 导入路径仍可用。
+需要控制权和回执时，使用 `aibox_led.lighting.FinnoxProducer`。从 `snapshot()` 读取所选实例、生效设置修订号和 `features.canvas`，以 `{"brightness": 128}`、当前实例和修订号启动。发送时使用返回的流 ID、递增序号、原 Unix 毫秒生成时刻和 RGB 通道值。SDK 帧有效期为 200 ms。保存启动返回的 writer ID，在 `stop()` 时作为 `expected_writer_id` 传入。
 
-| 调用 | 约定 |
-| --- | --- |
-| `FinnoxClient(access_file)` 和 `catalog()` | 用 operator 访问文件通过 SDK 连接，目录返回 LED 执行器条目。 |
-| `FinnoxProducer(client, uid=...)` 和 `snapshot()` | 按硬件 UID 选灯板，读取当前实例、已生效驱动设置、路径和写入者。明确控制实灯时设 `require_real=True`。 |
-| `start(settings, instance_id, settings_revision=...)` | 取得当前写入者。使用最近一次快照的实例及字符串修订号。亮度为 0–255 整数。灯效还需要受支持的名称、两组 RGB 列表（各含 3 个 0–255 整数）、以毫秒计的周期和过渡、方向 `1` 或 `-1`、形态 `1..16` 和布尔值 `keep_phase`。范围受设备能力限制。`update(...)` 在当前写入者下更新画面或灯效。 |
-| `frame(body)` | 传入当前实例和流 ID、递增序号、Unix 毫秒生成时刻，以及从逻辑左上角逐行排列的 192 个 0–255 RGB 整数。把帧亮度缩放一次后送入，按 `effective.period_us` 给出的微秒间隔发送。回执给出入队结果和跳过原因，SDK 帧时限为 200 毫秒。 |
-| `stop(instance_id, expected_writer_id=...)` 后 `close()` | 请求关灯并查看快照中可用的释放证据。保留 `start` 返回的写入者 ID。`close()` 结束续租，尝试释放未结束的控制，并关闭连接。若构造控制器失败，直接关连接。 |
-
-处理 `FinnoxError` 时查看 `code` 和可用的 `request_id`。结果未知时先查询原请求证据，再决定是否发起新操作。重连后读取新实例和当前设置，再重新开始。输出模式和频率在 Finnox 设备管理中修改。
+检查 `FinnoxError.code` 和可用的 `request_id`。写入结果未知时先按原号查询，再决定是否重试。
 
 ## 源码目录
 
 | 路径 | 用途 |
 | --- | --- |
-| [`src/aibox_led/connection/`](src/aibox_led/connection/) | Finnox SDK 连接、设备发现、状态读取与连接清理 |
-| [`src/aibox_led/lighting/`](src/aibox_led/lighting/) | 共用的选灯、控制权、逐帧、灯效、关灯 |
+| [`src/aibox_led/connection/`](src/aibox_led/connection/) | EmoraOS Dev Kit Manager Python SDK 连接、设备发现、状态读取与连接清理 |
+| [`src/aibox_led/lighting/`](src/aibox_led/lighting/) | 共用的选灯、控制权、逐帧、关灯 |
 | [`src/aibox_led/web/`](src/aibox_led/web/) 与 [`web/dist/`](web/dist/) | 本机 HTTP 适配与网页资源 |
 | [`src/aibox_led/diagnostics/`](src/aibox_led/diagnostics/) | 长测客户端及证据写入 |
-| [`examples/`](examples/) 和 [`tests/`](tests/) | 无网页的灯控示例与 Python／Chromium 测试 |
+| [`examples/`](examples/) 和 [`tests/`](tests/) | LED Module 的命令行示例与 Python／Chromium 测试 |
 
-wheel 保留 Finnox 桌面入口 `share/aibox-led-studio/launch.py` 及其相邻资源，也保留 `aibox-led-soak` 命令。
+## 检查画面送达
+
+用 LED Module 的 UID 和对应的 `--route` 启动 LED Studio。只读预检使用 `--check`。帧率需与 EmoraOS Dev Kit Manager 中已生效的值一致。
+
+```sh
+aibox-led-soak --uid "$FINNOX_LED_UID" --route wireless --fps 25 --seconds 30 --out ./evidence/frame-25
+```
+
+50 Hz 使用 `--fps 50`。30 分钟采样使用 `--seconds 1800`。
+
+无线全画面长测中，一次周期 STATUS 的两次读取均明确返回未发送的 BUSY 时，记作一次缺样，一秒内补采。连续两次缺样，或发现保护、身份及路径异常，立即结束并走常规关灯和释放控制权流程。出现 STATUS 缺样的场次仍标为证据不完整。
+
+压缩后的画面状态可能省略控制字段。长测工具会按同一个 LED Module 和画面流只读复核一次。证据仍缺时报告 `EVIDENCE_INCOMPLETE`，用原 writer 收尾。读到控制持有人、画面流或输出状态明确变更时报告 `OUTPUT_INTERRUPTED`。网页源序号、SDK 入队回执和电气输出计数各自记录。
+
+原生 RF 路径的长测分别记录原号关灯、释放控制权和矩阵电源证据。STATUS 无法确认矩阵电源轨。
+
+### 桌面打包
+
+EmoraOS Dev Kit Manager 从交付清单记录的带版本号 `aibox_led_studio-*.whl` 提取 LED Studio。wheel 包含入口 `share/aibox-led-studio/launch.py`、网页资源和 `aibox-led-soak` 命令。
 
 ## 测试与构建
 
@@ -113,7 +118,7 @@ python -m build
 aibox-led-soak --help
 ```
 
-仓库测试使用模拟灯板、本地服务和可控时钟，覆盖离线预览、页面操作、启动时限、兼容导入和资源定位。另用 Finnox 软件夹具可验证 SDK 连接、逐帧和模板提交、写入者清理。真实 USB／无线链路、实际出光和性能需要实板测试。
+仓库测试使用模拟的 LED Module、本地服务和可控时钟，覆盖离线预览、页面操作、启动时限、兼容导入和资源定位。另用 Finnox 软件夹具可验证 SDK 连接、逐帧提交、写入者清理。真实 USB／无线链路、实际出光和性能需要实板测试。
 
 ## 文件版本
 
@@ -126,8 +131,13 @@ aibox-led-soak --help
 | 现象 | 检查项 |
 | --- | --- |
 | 无法打开离线预览 | 从工作区提供 `web/dist` 静态文件，使用带 `?preview=1` 的网址。 |
-| SDK 安装失败 | 检查 SDK 文件名是否带版本、版本是否在支持范围、当前是否使用正确的虚拟环境。 |
-| 找不到灯板或驱动设置未生效 | 在设备管理中检查完整 UID、operator 权限、当前 USB／无线路径、设置是否已应用。 |
+| SDK 安装失败 | 检查 `emoraos_manager-*.whl` 文件名是否带版本、版本是否在支持范围，以及当前虚拟环境。 |
+| 未检测到可用的 2.4G 接收机 | 重新连接 2.4G 接收机，或在 EmoraOS Dev Kit Manager 切换为有线模式，并用 USB 数据线连接 LED Module。控制路径就绪后，LED Studio 会清除提示。设置核验后，点击「开始输出」。 |
+| 找不到 LED Module 或驱动设置未生效 | 在 EmoraOS Dev Kit Manager 中检查完整 UID、operator 权限、当前 USB／无线路径、设置是否已应用。 |
 | 提示忙、实例过期或结果未知 | 读取当前写入者与实例。结果未知时核对原回执，等当前路径和设置就绪后再手动开始。 |
+
+Finnox 的摘要未包含所选 LED Module 的控制能力时，LED Studio 保留当前选择并重新读取当前状态。控制适配器和生效设置均确认后，才能开始输出。
+
+LED Studio 根据 Finnox 的当前设备状态显示所选 LED Module 使用的 2.4G 接收机和控制路径。2.4G 接收机就绪后，LED Module 的控制路径和输出设置仍可能在核验中。
 
 [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [Google 发布准备指南](https://opensource.google/documentation/reference/releasing/preparing) · [Google Python 风格指南](https://google.github.io/styleguide/pyguide.html)

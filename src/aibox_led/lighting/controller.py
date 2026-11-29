@@ -1,6 +1,6 @@
-# File version: 0.3.36
+# File version: 0.3.56
 # SPDX-License-Identifier: MIT
-"""Control lamp frames, effects and output ownership through Finnox."""
+"""Control LED Module frames and output ownership through Finnox."""
 from __future__ import annotations
 
 import copy
@@ -10,9 +10,10 @@ import sys
 import threading
 import time
 
-from .. import (PERIODIC_TEMPLATE_SCHEMA, active_driver_settings, periodic_template_available,
-                template_queue_capacity, unsigned)
-from ..connection.client import FinnoxError, invoke, result_receipt, wireless_binding
+from .. import FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE, LED_SETTINGS_SCHEMA, active_driver_settings, unsigned
+from ..connection.client import (ADAPTER_DETAILS_MESSAGE, ADAPTER_DETAILS_PENDING, FinnoxError,
+                                 adapter_details_pending, confirmed_control_route, has_wireless_route_status,
+                                 invoke, is_real_lamp, result_receipt, wireless_binding)
 
 
 RELEASE_READBACK_SECONDS = 7
@@ -20,8 +21,6 @@ SETTINGS_READ_MAX_AGE = 3
 STATUS_READ_SECONDS = 3
 STATUS_RETRY_MIN_DELAY = .04
 BROWSER_TIMEOUT_SECONDS = 8
-ARTWORK_FIELDS = {'brightness', 'effect', 'color', 'color2', 'period_ms',
-                  'transition_ms', 'direction', 'form', 'keep_phase', 'palette'}
 RETIRED_ROUTE_ERRORS = {'LED_ROUTE_CHANGED', 'LED_ROUTE_UNAVAILABLE', 'STALE_DEVICE',
                         'REAL_DEVICE_UNAVAILABLE', 'LED_LIVE_ADAPTER_UNAVAILABLE', 'CAPABILITY_UNAVAILABLE'}
 REDISCOVER_ERRORS = RETIRED_ROUTE_ERRORS | {'DEVICE_NOT_FOUND', 'DEVICE_UNAVAILABLE', 'AMBIGUOUS_UID'}
@@ -56,22 +55,41 @@ def available_operations(device):
     return {op.get('id') for op in device.get('operations', ()) if op.get('available') is True}
 
 
-def features(device):
+def frame_available(device):
     profile = device.get('led_profile') or {}
-    ops = available_operations(device)
     fixture = device.get('fixture') is True
-    modes = profile.get('modes', ('effect', 'frame') if fixture else ()) or ()
-    control = (profile.get('id') == 'finnox.led/1' and profile.get('available') is True
-               and (fixture or profile.get('live_adapter') is True) and 'led.control' in ops)
-    effect = control and 'effect' in modes and 'led.effect' in ops and bool(profile.get('effects'))
-    return dict(effect=effect,
-                canvas=control and 'frame' in modes and profile.get('frame_available', fixture) is True,
-                pulse=effect and profile.get('pulse_available', fixture) is True)
+    modes = profile.get('modes', ('frame',) if fixture else ()) or ()
+    return (profile.get('id') == 'finnox.led/1' and profile.get('available') is True
+            and (fixture or profile.get('live_adapter') is True) and 'led.control' in available_operations(device)
+            and 'frame' in modes and profile.get('frame_available', fixture) is True)
 
 
-def effect_arguments(settings):
-    return {key: settings[key] for key in ('brightness', 'color', 'color2', 'period_ms',
-                                          'transition_ms', 'direction', 'form', 'keep_phase')}
+def browser_device(device):
+    view = {key: value for key, value in device.items() if key != 'led_settings'}
+    profile = view.get('led_profile')
+    if profile:
+        view['led_profile'] = {key: value for key, value in profile.items()
+                               if key not in {'effects', 'local_effects', 'pulse_available',
+                                              'periodic_template_admission', 'parameter_update_rates_hz'}
+                               and not key.startswith('template_')}
+        if 'modes' in profile:
+            view['led_profile']['modes'] = [mode for mode in (profile['modes'] or ()) if mode == 'frame']
+    if 'operations' in view:
+        view['operations'] = [op for op in view['operations'] if not (op.get('id') or '').startswith(
+            ('led.effect', 'led.pulse', 'led.template'))]
+    return view
+
+
+def retired_settings(device):
+    settings = device.get('led_settings')
+    if not isinstance(settings, dict) or settings.get('schema') != LED_SETTINGS_SCHEMA or settings.get('instance_id') != device.get('instance_id'):
+        return False
+    effective = settings.get('effective')
+    if settings.get('state') == 'active' and isinstance(effective, dict):
+        return effective.get('mode') == 'effect'
+    draft = settings.get('draft')
+    return (settings.get('reason') in {FRAME_ONLY_CODE, 'LED_WIRELESS_LOCAL_EFFECT_PAUSED'}
+            or (settings.get('draft_saved') is True and isinstance(draft, dict) and draft.get('mode') == 'effect'))
 
 
 def _validate_frame(rgb):
@@ -123,14 +141,15 @@ def shutdown_projection(target, led):
 
 
 class FinnoxProducer:
-    """Hold one lamp selection and its output lease for a Python or web caller.
+    """Hold one LED Module selection and its output lease for a Python or web caller.
 
     Call close() after use to stop the current output, end lease maintenance
     and close the supplied client. If construction fails, close the client
-    in the caller. Driver mode and rate come from Finnox Device Manager.
+    in the caller. Driver mode and rate come from EmoraOS Dev Kit Manager.
     """
 
-    def __init__(self, client, device_id=None, *, uid=None, route=None, require_real=False):
+    def __init__(self, client, device_id=None, *, uid=None, route=None, require_real=False,
+                 allow_waiting_route=False):
         """Discover lamps and optionally select one before starting maintenance.
 
         Args:
@@ -139,6 +158,8 @@ class FinnoxProducer:
             uid: Full 24-hex hardware UID. When present it selects the device.
             route: Optional required current route, "usb" or "wireless".
             require_real: Require a specific live device and disallow fixtures.
+            allow_waiting_route: Let the browser select a known LED Module without live control
+                while an automatic route is unavailable.
 
         Raises:
             FinnoxError: Discovery fails or the requested target is unavailable.
@@ -150,13 +171,13 @@ class FinnoxProducer:
         self.selected_identity = None
         self.reattaching = False
         self.require_real = require_real
+        self.allow_waiting_route = allow_waiting_route
         self.required_uid = uid.upper() if require_real and uid else None
         self.route = route
         self.active = False
         self.settings = None
         self.last_result = None
         self.last_command = None
-        self.first_template = None
         self.last_release = None
         self.route_shutdown = None
         self.control_started_ms = 0
@@ -177,8 +198,6 @@ class FinnoxProducer:
         self.browser_seen = None
         self.browser_exit = None
         self.frame_sequence = -1
-        self.template_slot = -1
-        self.template_admissions = {}
         self.sent = self.skipped = 0
         self.ending = threading.Event()
         self.refresh()
@@ -186,11 +205,11 @@ class FinnoxProducer:
             matches = [d for d in self.devices if str(d.get('uid', '')).lower() == uid.lower()]
             if len(matches) != 1:
                 raise FinnoxError('REAL_DEVICE_NOT_DISCOVERED',
-                    f'Finnox目录未提供唯一的目标灯板UID {uid}；真实无线设备目录/路由尚未就绪')
+                    f'Finnox 目录尚未提供唯一对应 UID {uid} 的 LED Module。请检查当前设备和连接。')
             device_id = matches[0]['id']
         if device_id:
             self.select(device_id)
-        if self.require_real:
+        if self.require_real and not (self.allow_waiting_route and self._waiting_for_route(self.device or {})):
             self._assert_real()
         self.maintenance = threading.Thread(target=self._maintain, name='finnox-led-lease', daemon=True)
         self.maintenance.start()
@@ -206,25 +225,40 @@ class FinnoxProducer:
             self.selected_identity = None
             self.reattaching = False
             self.selection += 1
-            self.settings_read_at = self.latest_driver_settings = self.first_template = None
+            self.settings_read_at = self.latest_driver_settings = None
             self._drop_control()
             self.passive_stop = None
             self.generation = service["generation"]
             self.service_instance = service["service_instance"]
             self.last_error = {"code": "STALE_SERVICE", "message": "Finnox 服务连接已改变，请刷新目录并重新选择设备"}
-        elif not service["connected"] or not service["online"]:
+        elif not service["connected"]:
             self.settings_read_at = None
+            if self.control is not None:
+                # D11: output ends with the connection and is never started again
+                # by itself. The selection stays; the SDK reconnects on its own.
+                self.last_error = self._connection_lost()
             self.active = False
             self._drop_control()
+        elif not service["online"] and self.control is None:
+            self.settings_read_at = None
+        # R7/D5: a same-instance service offline keeps an active writer. The SDK
+        # retries its renewal (up to 10 s, within the lease) and ends the control
+        # with LEASE_EXPIRED or RENEW_FAILED if the service does not come back.
         return service
+
+    @staticmethod
+    def _connection_lost():
+        return {'code': 'LED_CONNECTION_LOST', 'message': 'LED Module 连接已中断，输出已停止。重新连接后请重新开始输出。'}
 
     def refresh(self):
         with self.lock:
             self._check_epoch()
-            if not self.client.summary()["connected"]:
-                self.client.reconnect()
-                self._check_epoch()
+            # The SDK reconnects by itself (D11) and keeps this service's objects.
+            # Forcing a reconnect here would retire them and the selection.
             self._refresh_selection(self.client.catalog())
+            if (self.last_error or {}).get('code') == 'STALE_SERVICE':
+                # This explicit refresh is the step STALE_SERVICE asked for.
+                self.last_error = None
             self.last_poll = 0
         return self.snapshot()
 
@@ -247,7 +281,7 @@ class FinnoxProducer:
             self._drop_control()
             self.client.forget(previous['id'])
             self.device = current
-        elif previous is None:
+        elif previous is None or self._waiting_for_route(previous):
             self.device = current
 
     def select(self, device_id):
@@ -256,16 +290,18 @@ class FinnoxProducer:
             self._check_epoch()
             target = next((d for d in self.devices if d["id"] == device_id), None)
             if target is None:
-                self._error("DEVICE_NOT_FOUND", "请按 Finnox 目录中的完整设备标识选择灯板")
+                self._error("DEVICE_NOT_FOUND", "请按 Finnox 目录中的完整设备标识选择 LED Module")
             if self.required_uid and str(target.get('uid', '')).upper() != self.required_uid:
-                self._error('WRONG_DEVICE', '此 Studio 实例固定使用启动时指定的完整灯板 UID')
+                self._error('WRONG_DEVICE', '此 LED Studio 会话固定使用启动时指定的完整 LED Module UID')
             if self.active:
-                self._error("OUTPUT_ACTIVE", "请先停止当前灯板输出，再切换设备")
+                self._error("OUTPUT_ACTIVE", "请先停止当前 LED Module 输出，再切换设备")
             previous, self.device = self.device, copy.deepcopy(target)
             try:
-                if self.require_real:
+                waiting = self._waiting_for_route(target)
+                if self.require_real and not (self.allow_waiting_route and waiting):
                     self._assert_real()
-                self.client.led(target)
+                if not waiting:
+                    self.client.led(target)
             except FinnoxError:
                 self.device = previous
                 raise
@@ -276,7 +312,7 @@ class FinnoxProducer:
             self._drop_control()
             self.selected_identity = device_identity(target)
             self.reattaching = False
-            self.settings = self.last_result = self.last_command = self.last_error = self.first_template = None
+            self.settings = self.last_result = self.last_command = self.last_error = None
             self.last_release = None
             self.passive_stop = None
             self.last_poll = 0
@@ -294,14 +330,16 @@ class FinnoxProducer:
             self.polling = True
             self.last_poll = time.monotonic()
             started = self.last_poll
+        reading_catalog = previous is None or (self._waiting_for_route(previous)
+                                               and not adapter_details_pending(previous))
         try:
-            if previous is None:
+            if reading_catalog:
                 devices = self.client.catalog()
                 with self.lock:
                     self._check_epoch()
-                    if self.selection == selection and self.device is None:
+                    if self.selection == selection and self.device is previous:
                         self._refresh_selection(devices)
-                        if self.device:
+                        if self._ready() and frame_available(self.device):
                             self.last_poll = 0
                 return
             observed = self.client.refresh_device(previous)
@@ -316,7 +354,7 @@ class FinnoxProducer:
                     self._stop_for_passive_fault(error)
                     return  # Keep the known SDK handle for native status reads.
                 missing = error.code == 'OPERATION_REJECTED' and str(error) == 'Device not found'
-                if previous and (missing or error.code in REDISCOVER_ERRORS or retired_route_rejection(error)):
+                if not reading_catalog and (missing or error.code in REDISCOVER_ERRORS or retired_route_rejection(error)):
                     try:
                         devices = self.client.catalog()
                     except FinnoxError:
@@ -327,6 +365,8 @@ class FinnoxProducer:
                 self.last_error = error.public()
                 self._drop_control()
                 if previous:
+                    self.device = {key: value for key, value in previous.items()
+                                   if key != 'studio_output_route_blocker'}
                     self.client.forget(previous['id'])
         else:
             with self.lock:
@@ -364,10 +404,8 @@ class FinnoxProducer:
         self._check_device_read(self.device, observed)
         self.device = observed
         current = active_driver_settings(observed)
-        if current:
-            kind = 'canvas' if current['effective']['mode'] == 'frame' else 'effect'
-            if not features(observed)[kind]:
-                current = None
+        if current and not frame_available(observed):
+            current = None
         previous = self.latest_driver_settings
         self.settings_read_at = None
         if (current and service['connected'] and service['online']
@@ -379,18 +417,37 @@ class FinnoxProducer:
         if self.control and self._driver_settings() != self.control_settings:
             self.active = False
             self._drop_control()
-            self.last_error = {'code': 'LED_SETTINGS_CHANGED', 'message': '驱动设置已失效或改变，请重新开始输出'}
+            self.last_error = self._dropped_writer_reason()
+
+    def _dropped_writer_reason(self):
+        # A read showed the lamp without a connection, or other driver settings.
+        if not self._ready():
+            return self._connection_lost()
+        return {'code': 'LED_SETTINGS_CHANGED', 'message': '驱动设置已失效或改变，请重新开始输出'}
 
     def _driver_settings(self):
-        if (self.settings_read_at is None or time.monotonic() - self.settings_read_at > SETTINGS_READ_MAX_AGE
-                or not self._ready() or self.latest_driver_settings['instance_id'] != self.device['instance_id']):
+        """Settings of the last valid device read; None once a read invalidated them.
+
+        A read older than SETTINGS_READ_MAX_AGE still counts while a live writer
+        holds these settings: a slow status read no longer ends output (r2.1 R7);
+        the SDK lease retry decides that. Starting output needs a fresh read.
+        """
+        if (self.settings_read_at is None or not self._ready()
+                or self.latest_driver_settings['instance_id'] != self.device['instance_id']):
+            return None
+        held = (self.control is not None and getattr(self.control, 'error', None) is None
+                and self.latest_driver_settings == self.control_settings)
+        if time.monotonic() - self.settings_read_at > SETTINGS_READ_MAX_AGE and not held:
             return None
         return self.latest_driver_settings
 
     def _ready(self):
         d = self.device or {}
         if self.require_real and (d.get('fixture') is not False
-                or d.get('led_profile', {}).get('live_adapter') is not True):
+                or (d.get('led_profile') or {}).get('live_adapter') is not True):
+            return False
+        access = (d.get('network') or {}).get('access') or {}
+        if is_real_lamp(d) and has_wireless_route_status(access) and not confirmed_control_route(access):
             return False
         return (d.get("connection", {}).get("state") == "connected"
                 and d.get("enabled", True) is True
@@ -404,19 +461,50 @@ class FinnoxProducer:
         routes = profile.get('routes', ('wireless',) if device.get('fixture') is True else ()) or ()
         return self.route in routes and access.get('current_control_path') == self.route
 
+    def _waiting_for_route(self, device):
+        if device.get('enabled') is not True:
+            return False
+        access = (device.get('network') or {}).get('access') or {}
+        if adapter_details_pending(device):
+            return self.route is None or access.get('current_control_path') == self.route
+        if not is_real_lamp(device):
+            return False
+        if (retired_settings(device) and (device.get('led_profile') or {}).get('live_adapter') is True
+                and not frame_available(device) and (self.route is None or access.get('current_control_path') == self.route)):
+            return True  # A legacy settings record is readable without frame capability.
+        if self.route is not None:
+            return False
+        if has_wireless_route_status(access):
+            return not confirmed_control_route(access)
+        return (access.get('current_control_path') == 'none'
+                and 'led.control' not in available_operations(device))
+
     def _assert_real(self):
         d = self.device or {}
         if d.get('fixture') is not False:
-            self._error('REAL_DEVICE_REQUIRED', '目标不是已确认的真实灯板；已拒绝仿真，不会打开控制页面')
-        profile = d.get('led_profile', {})
+            self._error('REAL_DEVICE_REQUIRED', '请在 EmoraOS Dev Kit Manager 选择已确认的实体 LED Module')
+        if adapter_details_pending(d):
+            self._error(ADAPTER_DETAILS_PENDING, ADAPTER_DETAILS_MESSAGE)
+        profile = d.get('led_profile') or {}
         if profile.get('id') != 'finnox.led/1' or profile.get('live_adapter') is not True:
             self._error('LED_LIVE_ADAPTER_UNAVAILABLE',
                 'Finnox 当前未提供真实灯光控制，请检查当前连接及设备能力')
         if not self._matches_route(d):
-            self._error('LED_ROUTE_UNAVAILABLE', f'Finnox 当前未证明灯板的 {self.route} 控制路径可用')
-        support = features(d)
-        if not self._ready() or not (support['effect'] or support['canvas']):
-            self._error('REAL_DEVICE_UNAVAILABLE', '真实灯板当前不可达、已停用或缺少灯光能力')
+            self._error('LED_ROUTE_UNAVAILABLE', f'Finnox 当前未证明 LED Module 的 {self.route} 控制路径可用')
+        if not self._ready() or not frame_available(d):
+            self._error('REAL_DEVICE_UNAVAILABLE', '真实 LED Module 当前不可达、已停用或缺少灯光能力')
+
+    @staticmethod
+    def _command_record(result, body):
+        command = {field: getattr(result, field) for field in
+                   ('request_id', 'command_id', 'expires_at_unix_ms', 'status', 'stage',
+                    'device_applied', 'fixture')}
+        for field in ('route', 'original_operation', 'device_result', 'command_sequence',
+                      'runtime_source_revision', 'template_host_timing', 'startup_phase', 'output_stopped',
+                      'local_effect_update', 'event_id'):
+            if field in body:
+                command[field] = body[field]
+        return command
 
     def _record(self, result, *, query_unknown=True):
         if result.unknown and query_unknown:
@@ -424,14 +512,8 @@ class FinnoxProducer:
             result = invoke(result.query, timeout=4)
         response = result.raw
         self.last_result = response
-        self.last_command = {field: getattr(result, field) for field in
-                             ('request_id', 'command_id', 'expires_at_unix_ms', 'status', 'stage',
-                              'device_applied', 'fixture')}
         body = response.get('result') or {}
-        for field in ('route', 'original_operation', 'device_result', 'command_sequence',
-                      'runtime_source_revision', 'template_host_timing', 'startup_phase', 'output_stopped'):
-            if field in body:
-                self.last_command[field] = body[field]
+        self.last_command = self._command_record(result, body)
         invoke(result.raise_for_status)
         self.last_error = None
         led = body.get('led')
@@ -448,8 +530,6 @@ class FinnoxProducer:
         self.control = None
         self.control_settings = None
         self.writer_id = None
-        self.template_admissions.clear()
-        self.template_slot = -1
         if stack is not None:
             if released:
                 stack.pop_all()
@@ -489,12 +569,12 @@ class FinnoxProducer:
                     return
                 self._check_epoch()
                 self._expire_browser()
-                if self.control and self._driver_settings() is None:
-                    self.active = False
-                    self._drop_control()
                 if self.control and self.control.error:
                     invoke_error = self.control.error
-                    error = FinnoxError(invoke_error.code, invoke_error.reason, request_id=invoke_error.request_id,
+                    # The SDK ends control with CONNECTION_LOST when its MQTT link drops.
+                    code, reason = ((invoke_error.code, invoke_error.reason) if invoke_error.code != 'CONNECTION_LOST'
+                                    else ('LED_CONNECTION_LOST', self._connection_lost()['message']))
+                    error = FinnoxError(code, reason, request_id=invoke_error.request_id,
                                         result=invoke_error.result.raw if invoke_error.result else None)
                     if self._passive_reply_fault(error):
                         self._stop_for_passive_fault(error)
@@ -526,6 +606,7 @@ class FinnoxProducer:
         target, generation, service = self.device, self.generation, self.client.service_instance
         path = ((target.get('network') or {}).get('access') or {}).get('current_control_path')
         context = self.client.active_control(target, admission, route=self.route or path)
+        expected = (admission['effective']['mode'], admission['effective']['fps'])
         stack = ExitStack()
         started_ms = time.time_ns() // 1_000_000
         try:
@@ -542,7 +623,7 @@ class FinnoxProducer:
         self.control_started_ms = started_ms
         self.frame_sequence = -1
         self._record(control.last_result)
-        if (control.mode, control.fps) != (admission['effective']['mode'], admission['effective']['fps']):
+        if (control.mode, control.fps) != expected:
             self._error('LED_SETTINGS_CHANGED', '控制权与读到的驱动设置不一致')
         return True
 
@@ -569,7 +650,10 @@ class FinnoxProducer:
         if engineering_readback and target.get('fixture') is False:
             self._read_release_state(target, record, generation)
         error.startup_cleanup = record
-        self.last_release = {**record, 'release': error.release_result}
+        start = (error.result or {}).get('result') or {}
+        self.last_release = {**record, 'release': error.release_result,
+                             'start_receipt': dict(original_operation=start.get('original_operation'),
+                                                   command_id=start.get('command_id'), request_id=error.request_id)}
 
     def _observe_route_shutdown(self, target, led, *, previous=None, source='catalog'):
         proof = shutdown_projection(target, led)
@@ -620,7 +704,7 @@ class FinnoxProducer:
         return record
 
     def snapshot(self, *, poll=True):
-        """Return a detached state dictionary for the selected lamp and writer."""
+        """Return a detached state dictionary for the selected LED Module and writer."""
         if poll:
             self._poll_device()
         with self.lock:
@@ -633,13 +717,10 @@ class FinnoxProducer:
                     self._observe_route_shutdown(device, led, source='mqtt')
                     if self.active:
                         device['led'] = with_frame_observation(device.get('led') or {}, led)
-            support = features(device or {})
             driver_settings = self._driver_settings()
             active_control_api = getattr(self.client, 'active_control_api', False)
-            mode = (driver_settings or {}).get('effective', {}).get('mode')
-            support = dict(canvas=mode == 'frame' and active_control_api and support['canvas'],
-                           effect=mode == 'effect' and active_control_api and support['effect'],
-                           pulse=mode == 'effect' and active_control_api and support['pulse'])
+            support = dict(canvas=bool(driver_settings and active_control_api and frame_available(device or {})))
+            frames_only = retired_settings(device or {})
             # The legacy light event supplies compatibility state. Native
             # template and frame state comes from the catalog and receipt.
             observe_light = device and (device.get("fixture") is True or "light" in device)
@@ -656,14 +737,24 @@ class FinnoxProducer:
                 age = int(time.time() * 1000) - int(light.get("observed_at_unix_ms", 0))
                 light["valid"] = (light.get("valid") is True and self._ready()
                                   and 0 <= age <= light.get("max_age_ms", 0))
+            settings_status = (device or {}).get('led_settings')
+            settings_state = None
+            if (service["connected"] and service["online"] and self._ready()
+                    and isinstance(settings_status, dict)
+                    and settings_status.get('schema') == LED_SETTINGS_SCHEMA
+                    and settings_status.get('instance_id') == device['instance_id']):
+                settings_state = settings_status.get('state')
             claimed = bool(self.control and self.writer_id and
                            ((device or {}).get('led', {}).get('writer') or {}).get('writer_id') == self.writer_id)
-            devices = [{key: value for key, value in d.items() if key != 'led_settings'} for d in self.devices]
+            devices = [browser_device(d) for d in self.devices]
             if device:
-                device.pop('led_settings', None)
+                device = browser_device(device)
             return copy.deepcopy(dict(
                 schema="finnox.led.producer/1", snapshot_revision=str(time.monotonic_ns()),
                 service=service, devices=devices, selected=device, driver_settings=driver_settings,
+                adapter_details_pending=adapter_details_pending(device or {}),
+                driver_settings_state=settings_state,
+                frame_settings_required=frames_only,
                 reattaching_uid=self.selected_identity[0] if self.reattaching and self.selected_identity else None,
                 active_control_api=active_control_api,
                 ready=bool(service["connected"] and service["online"] and self._ready()),
@@ -671,52 +762,50 @@ class FinnoxProducer:
                 writer_id=self.writer_id, claimed=claimed,
                 browser_page=self.browser_page, browser_exit=self.browser_exit,
                 sent=self.sent, skipped=self.skipped, last_result=self.last_result, last_command=self.last_command,
-                first_template=self.first_template,
                 error=self.last_error, require_real=self.require_real, route=self.route,
                 sdk_version=self.client.sdk_version,
-                template_queue_api=getattr(self.client, 'template_queue_api', False),
-                periodic_template_api=getattr(self.client, 'periodic_template_api', False),
-                periodic_template_schedule_api=self._planned_template_slots(device),
                 passive_stop=self.passive_stop, last_release=self.last_release,
                 route_shutdown=self._route_shutdown_view(service),
                 features=support, protocol="finnox.device.request/1",
                 missing="" if support['canvas'] else "当前设备尚未开放实时画板输出"))
 
-    def _target(self, instance_id):
+    def _target(self, instance_id, *, releasing=False, read_only=False):
         service = self._check_epoch()
         if not service['connected'] or not service['online']:
             self._error('FINNOX_OFFLINE', 'Finnox 服务当前离线')
         if not self.device:
-            self._error("NO_DEVICE", "请先在 Finnox 目录中选择灯板")
-        if self.require_real:
-            self._assert_real()
+            self._error("NO_DEVICE", "请先在 Finnox 目录中选择 LED Module")
         if instance_id != self.device["instance_id"]:
             self._error("STALE_DEVICE", "网页设备实例已过期，请刷新后重新开始")
+        if releasing and self.control:
+            return self.device  # Release remains bound to the existing SDK lease.
+        if read_only:
+            return self.device
+        if self.require_real:
+            self._assert_real()
         if not self._ready():
-            self._error("DEVICE_UNAVAILABLE", "Finnox 中的灯板当前不可达或已停用")
+            self._error("DEVICE_UNAVAILABLE", "Finnox 中的 LED Module 当前不可达或已停用")
         return self.device
 
-    def _require_admission(self, *, revision=None, mode=None, active=False):
+    def _require_admission(self, *, revision=None, active=False):
         admission = self._driver_settings()
         if not admission or (active and self.control_settings != admission):
-            self._error('LED_SETTINGS_NOT_ACTIVE', '等待 Finnox 设备管理确认当前灯光设置')
+            self._error('LED_SETTINGS_NOT_ACTIVE', '等待 EmoraOS Dev Kit Manager 确认当前全画面设置')
         if revision is not None and revision != admission['revision']:
             self._error('LED_SETTINGS_CHANGED', '页面的驱动设置已过期，请检查当前设置后重新开始')
-        if mode is not None and admission['effective']['mode'] != mode:
-            self._error('LED_SETTINGS_MODE_MISMATCH', '此内容与驱动当前输出模式不符')
         return admission
 
-    def start(self, settings, instance_id, *, settings_revision, engineering_readback=False, browser_page=None):
+    def start(self, settings, instance_id, *, settings_revision, engineering_readback=False,
+              browser_page=None, stress_grant=None, stress_writer_id=None):
         """Acquire the current device writer and start output.
 
         Args:
-            settings: Artwork dictionary with integer brightness from 0 to 255.
-                Effect mode also needs effect, color, color2, period_ms,
-                transition_ms, direction, form and keep_phase.
+            settings: Frame brightness as an integer from 0 to 255.
             instance_id: Current selected instance ID from snapshot().
             settings_revision: Current driver-settings revision string.
             engineering_readback: Request additional device readback where available.
             browser_page: Optional page identity for browser lease cleanup.
+            stress_grant, stress_writer_id: Retired product arguments.
 
         Returns:
             Updated snapshot, including the active stream or writer identity.
@@ -724,10 +813,13 @@ class FinnoxProducer:
         Raises:
             FinnoxError: The device, revision, capability or writer is unavailable.
         """
+        if stress_grant is not None or stress_writer_id is not None:
+            self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
+        self._validate_settings(settings)
         with self.lock:
-            target = self._target(instance_id)
+            target = self._target(instance_id, read_only=True)
             if self.active:
-                self._error('OUTPUT_ACTIVE', '灯板已经输出，请使用当前控制权更新内容')
+                self._error('OUTPUT_ACTIVE', 'LED Module 已经输出，请使用当前控制权更新内容')
             # Read the same device.state again at the write boundary. The SDK
             # checks the expected revision through acquire/configure as well.
             try:
@@ -739,11 +831,12 @@ class FinnoxProducer:
                 raise
             service = self._check_epoch()
             if self.device is not target:
-                self._error('STALE_DEVICE', '读回期间 Finnox 服务或灯板已改变')
+                self._error('STALE_DEVICE', '读回期间 Finnox 服务或 LED Module 已改变')
             self._accept_device_read(observed, service)
+            if retired_settings(observed):
+                self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
             target = self._target(instance_id)
-            self.first_template = None
-            result = self._write_artwork(settings, target, settings_revision, engineering_readback)
+            result = self._start_frames(settings, target, settings_revision, engineering_readback)
             self.reattaching = False
             result['reattaching_uid'] = None
             if browser_page and self.control:
@@ -752,22 +845,23 @@ class FinnoxProducer:
                 result.update(browser_page=browser_page, browser_exit=None)
             return result
 
-    def _write_artwork(self, settings, target, revision, engineering_readback=False, *, updating=False):
-        if not isinstance(revision, str) or not unsigned(revision):
-            self._error('LED_SETTINGS_REVISION_REQUIRED', '输出需要当前驱动设置修订号')
-        admission = self._require_admission(revision=revision, active=updating)
-        self._validate_settings(settings, target, admission['effective']['mode'])
+    def _start_frames(self, settings, target, revision, engineering_readback=False):
+        admission = self._settings_revision(revision)
+        if not frame_available(target):
+            self._error('LED_FRAME_UNAVAILABLE', '当前设备未开放实时画板输出')
         self.passive_stop = self.last_release = self.route_shutdown = None
-        previous_control = self.control
         try:
-            return self._start(settings, target, admission, engineering_readback)
+            acquired = self._ensure_control(admission, engineering_readback=engineering_readback)
+            if acquired and target.get('fixture') is False:
+                self._accept_device_read(self.client.refresh_device(self.device), self._check_epoch())
+                self._target(target['instance_id'])
+                self._require_admission(revision=admission['revision'], active=True)
+                writer_id = ((self.device.get('led') or {}).get('writer') or {}).get('writer_id')
+                if not writer_id:
+                    self._error('NO_WRITER', '设备未读回刚申请的控制权')
+                self.writer_id = writer_id
+                self.last_poll = time.monotonic()
         except FinnoxError as error:
-            rate_limited = (error.code == 'LED_SETTINGS_RATE_LIMIT' and self.active and previous_control
-                            and self.control is previous_control and previous_control.error is None)
-            if rate_limited or self._retains_writer_after_busy(error, target, previous_control):
-                error.retained_writer = self.writer_id
-                self.last_error = error.public()
-                raise
             self.active = False
             self.last_command = None
             self.last_error = error.public()
@@ -775,210 +869,43 @@ class FinnoxProducer:
                 self.last_result = copy.deepcopy(error.result)
             self._drop_control()
             raise
-
-    def _retains_writer_after_busy(self, error, target, previous_control):
-        if (error.code != 'LED_DEVICE_BUSY' or not self.active or not self.writer_id
-                or previous_control is None or self.control is not previous_control
-                or previous_control.mode != 'effect' or previous_control.error is not None
-                or target.get('fixture') is not False):
-            return False
-        record = (error.result or {}).get('result') or {}
-        detail = record.get('device_result') or {}
-        route = record.get('route') or {}
-        op = record.get('original_operation') or {}
-        path = ((target.get('network') or {}).get('access') or {}).get('current_control_path')
-        writer = ((target.get('led') or {}).get('writer') or {}).get('writer_id')
-        return (record.get('status') == 'NOT_EXECUTED' and record.get('kind') in {'effect_set', 'effect'}
-                and writer == self.writer_id
-                and record.get('device_accepted') is False and record.get('device_applied') is False
-                and type(detail.get('code')) is int and detail['code'] == 1 and detail.get('stage') == 'none'
-                and record.get('instance_id') == target.get('instance_id')
-                and route.get('kind') == path and route.get('uid') == target.get('uid')
-                and bool(route.get('boot')) and op.get('boot') == route['boot']
-                and bool(route.get('owner_generation')) and op.get('owner_generation') == route['owner_generation']
-                and bool(op.get('operation')) and bool(record.get('command_id')) and bool(error.request_id))
-
-    def _validate_settings(self, settings, target, mode):
-        if settings.keys() - ARTWORK_FIELDS:
-            self._error('LED_SETTINGS_READ_ONLY', 'Studio 只接收画面和灯效参数。输出设置请在 Finnox 设备管理调整')
-        brightness = settings.get('brightness')
-        if type(brightness) is not int or not 0 <= brightness <= 255:
-            self._error('INVALID_ARGUMENT', '亮度必须为 0–255 整数')
-        profile = target['led_profile']
-        if settings.get('palette', 'custom') != 'custom':
-            self._error('CAPABILITY_UNAVAILABLE', '当前 Finnox 模板只提供自定义双色')
-        if mode != 'effect':
-            return
-        if any(k not in settings for k in ('effect', 'color', 'color2', 'period_ms', 'transition_ms',
-                                           'direction', 'form', 'keep_phase')):
-            self._error('INVALID_ARGUMENT', '模板参数不完整')
-        if settings['effect'] not in profile.get('effects', ()):
-            self._error('EFFECT_UNAVAILABLE', '当前设备未开放此模板')
-        maximum = profile.get('template_transition_max_ms', 10000)
-        if type(settings['transition_ms']) is not int or not 0 <= settings['transition_ms'] <= maximum:
-            self._error('TRANSITION_UNAVAILABLE', f'当前模板过渡时间可设为 0–{maximum} 毫秒')
-
-    def _start(self, settings, target, admission, engineering_readback):
-        acquired = self._ensure_control(admission, engineering_readback=engineering_readback)
-        if admission['effective']['mode'] == 'effect':
-            if acquired:
-                self.last_command = None
-            try:
-                self._record(invoke(self.control.effect, settings['effect'],
-                                    query_unknown_original=True, **effect_arguments(settings)))
-            finally:
-                if acquired and self.last_command is not None:
-                    # Live edits replace last_command. Keep the START receipt
-                    # associated with the instance and the submitted artwork.
-                    self.first_template = dict(instance_id=target['instance_id'],
-                                               settings_revision=admission['revision'],
-                                               requested_artwork=copy.deepcopy(settings),
-                                               receipt=copy.deepcopy(self.last_command))
-        if acquired and target.get('fixture') is False:
-            # Native finite receipts need a current state read for writer ownership.
-            self._accept_device_read(self.client.refresh_device(self.device), self._check_epoch())
-            self._target(target['instance_id'])
-            self._require_admission(revision=admission['revision'], active=True)
-            self.writer_id = ((self.device.get('led') or {}).get('writer') or {}).get('writer_id')
-            if not self.writer_id:
-                self._error('NO_WRITER', '设备未读回刚申请的控制权')
-            self.last_poll = time.monotonic()
-        self.settings = copy.deepcopy(settings)
+        self.settings = settings.copy()
         self.active = True
         return self.snapshot(poll=False)
 
-    def update(self, settings, instance_id, *, settings_revision, expected_writer_id=None):
-        """Update artwork for the active writer and return the new snapshot."""
+    def _settings_revision(self, revision, *, active=False):
+        if not isinstance(revision, str) or not unsigned(revision):
+            self._error('LED_SETTINGS_REVISION_REQUIRED', '输出需要当前驱动设置修订号')
+        return self._require_admission(revision=revision, active=active)
+
+    def _validate_settings(self, settings):
+        if (settings.get('mode', 'frame') != 'frame'
+                or settings.keys() & {'effect', 'color', 'color2', 'period_ms', 'transition_ms',
+                                      'direction', 'form', 'keep_phase', 'palette', 'pulse'}):
+            self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
+        if set(settings) - {'brightness'}:
+            self._error('LED_SETTINGS_READ_ONLY', 'LED Studio 只接收画面亮度。输出设置请在 EmoraOS Dev Kit Manager 调整')
+        brightness = settings.get('brightness')
+        if type(brightness) is not int or not 0 <= brightness <= 255:
+            self._error('INVALID_ARGUMENT', '亮度必须为 0–255 整数')
+
+    def update(self, settings, instance_id, *, settings_revision, expected_writer_id=None,
+               template_stress=False):
+        """Update brightness for subsequent frames from the current writer."""
+        if template_stress:
+            self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
+        self._validate_settings(settings)
         with self.lock:
             target = self._target(instance_id)
             writer = ((target.get('led') or {}).get('writer') or {}).get('writer_id')
-            if not (self.active and self.control and expected_writer_id
-                    and expected_writer_id == self.writer_id == writer):
+            if not (self.active and self.control and expected_writer_id == self.writer_id == writer and writer):
                 self._error('NO_WRITER', '原灯光控制权已结束，本次更新未下发')
-            return self._write_artwork(settings, target, settings_revision, updating=True)
+            self._settings_revision(settings_revision, active=True)
+            self.settings = settings.copy()
+            return self.snapshot(poll=False)
 
-    def _periodic_template_path(self, target):
-        path = ((target.get('network') or {}).get('access') or {}).get('current_control_path')
-        if not periodic_template_available(target, path):
-            self._error('PERIODIC_TEMPLATE_UNAVAILABLE', '当前路径未宣告周期模板接纳能力')
-        if not getattr(self.client, 'periodic_template_api', False):
-            self._error('PERIODIC_TEMPLATE_SDK_UNAVAILABLE', '当前 SDK 未提供周期模板提交与统计')
-        return path
-
-    def _planned_template_slots(self, target):
-        advertised = ((target or {}).get('led_profile') or {}).get('periodic_template_admission')
-        return (getattr(self.client, 'periodic_template_schedule_api', False)
-                and isinstance(advertised, dict) and advertised.get('source_schedule') is True)
-
-    def _queued_template_control(self, instance_id, writer_id, *, periodic=False):
-        target = self._target(instance_id)
-        capacity = template_queue_capacity(target)
-        if target.get('fixture') is not False or capacity is None:
-            self._error('TEMPLATE_QUEUE_UNAVAILABLE', '当前灯板未宣告模板队列容量')
-        current_writer = ((target.get('led') or {}).get('writer') or {}).get('writer_id')
-        control = self.control
-        if not (writer_id and writer_id == self.writer_id == current_writer and self.active
-                and control and control.mode == 'effect' and control.error is None):
-            self._error('NO_WRITER', '当前模板控制权不再有效')
-        if periodic is True:
-            self._periodic_template_path(target)
-            if not callable(getattr(control, 'submit_admitted_template', None)):
-                self._error('PERIODIC_TEMPLATE_SDK_UNAVAILABLE', '当前租约未提供周期模板提交')
-        elif periodic is False and not (callable(getattr(control, 'submit_effect', None))
-                                        and callable(getattr(control, 'read_effect', None))):
-            self._error('TEMPLATE_QUEUE_SDK_UNAVAILABLE', '当前 Finnox SDK 未提供模板提交与读回接口')
-        return target, control, capacity
-
-    def _template_receipt(self, result, target, deadline):
-        if (result.fixture or result.service_instance != self.client.service_instance
-                or result.device_id != target['id'] or result.instance_id != target['instance_id']
-                or not result.request_id or result.expires_at_unix_ms != deadline):
-            self._error('TEMPLATE_QUEUE_RECEIPT_MISMATCH', '模板结果的原身份、请求或期限不匹配')
-        return {**result_receipt(result), 'instance_id': result.instance_id, 'service_instance': result.service_instance}
-
-    def submit_template(self, settings, instance_id, writer_id, source_slot, expires_at_unix_ms, *,
-                        periodic=False, scheduled_at_unix_ms=None):
-        with self.lock:
-            target, control, capacity = self._queued_template_control(instance_id, writer_id, periodic=periodic)
-            self._require_admission(mode='effect', active=True)
-            self._validate_settings(settings, target, 'effect')
-            if settings['effect'] == 'off':
-                self._error('TEMPLATE_QUEUE_MODE_MISMATCH', '队列需要已运行的可见模板')
-            if periodic and (settings['transition_ms'] != 0 or settings['keep_phase'] is not False):
-                self._error('PERIODIC_TEMPLATE_REQUIRES_HARD_CUT', '周期模板要求即时硬切且不保持相位')
-            if type(source_slot) is not int or source_slot < (0 if periodic else 1) or source_slot <= self.template_slot:
-                self._error('STALE_TEMPLATE_SLOT', '模板源槽位必须递增')
-            if type(expires_at_unix_ms) is not int or not 0 < expires_at_unix_ms < 2**63:
-                self._error('INVALID_ARGUMENT', '模板原期限需要毫秒整数')
-            schedule = {}
-            if scheduled_at_unix_ms is not None:
-                if (not periodic or source_slot == 0 or type(scheduled_at_unix_ms) is not int
-                        or not 0 < scheduled_at_unix_ms < expires_at_unix_ms):
-                    self._error('INVALID_ARGUMENT', '仅周期模板的正数源槽可携带早于原期限的计划时间')
-                if self._planned_template_slots(target):
-                    schedule = dict(source_slot=source_slot, scheduled_at_unix_ms=scheduled_at_unix_ms)
-            # Keep unread admissions bounded without shadowing the HOST FIFO.
-            if len(self.template_admissions) >= capacity + 64:
-                self._error('TEMPLATE_READBACK_BACKLOG', '模板结果收集未跟上，停止提交新的槽位')
-            self.template_slot = source_slot
-            if expires_at_unix_ms <= time.time_ns() // 1_000_000:
-                self._error('COMMAND_EXPIRED', '该源槽位已超过原期限')
-            submit = control.submit_admitted_template if periodic else control.submit_effect
-            result = invoke(submit, settings['effect'], **effect_arguments(settings),
-                            expires_at_unix_ms=expires_at_unix_ms, admission_timeout=.1, **schedule)
-            receipt = self._template_receipt(result, target, expires_at_unix_ms)
-            if result.status == 'ACCEPTED':
-                if not result.command_id or result.command_id in self.template_admissions:
-                    self._error('TEMPLATE_QUEUE_RECEIPT_MISMATCH', '模板接纳缺少唯一原命令号')
-                self.template_admissions[result.command_id] = (result, periodic)
-            return receipt
-
-    def read_template(self, instance_id, writer_id, command_id):
-        with self.lock:
-            entry = self.template_admissions.get(command_id)
-            target, control, _ = self._queued_template_control(instance_id, writer_id,
-                                                               periodic=entry[1] if entry else None)
-            if entry is None:
-                self._error('TEMPLATE_ADMISSION_UNKNOWN', '当前控制权没有该原命令的待读回记录')
-            admission, periodic = entry
-            path = self._periodic_template_path(target) if periodic else None
-        result = (invoke(admission.query, refresh=False, timeout=.4) if periodic
-                  else invoke(control.read_effect, admission, timeout=.4))
-        with self.lock:
-            observed, current, _ = self._queued_template_control(instance_id, writer_id, periodic=periodic)
-            receipt = self._template_receipt(result, target, admission.expires_at_unix_ms)
-            if (current is not control or self.template_admissions.get(command_id) is not entry
-                    or (periodic and self._periodic_template_path(observed) != path)
-                    or result.request_id != admission.request_id or result.command_id != command_id):
-                self._error('TEMPLATE_QUEUE_RECEIPT_MISMATCH', '读回结果不属于本次原模板命令')
-            if result.status not in ('ACCEPTED', 'PENDING'):
-                self.template_admissions.pop(command_id)
-            return receipt
-
-    def read_periodic_template(self, instance_id, *, expected_writer_id=None):
-        with self.lock:
-            target = self._target(instance_id)
-            path = self._periodic_template_path(target)
-            generation = self.generation
-            writer, control = self.writer_id, self.control
-            if expected_writer_id is not None:
-                self._queued_template_control(instance_id, expected_writer_id, periodic=True)
-            led = self.client.led(target)
-            if not callable(getattr(led, 'read_template_admission', None)):
-                self._error('PERIODIC_TEMPLATE_SDK_UNAVAILABLE', '当前灯板未提供周期模板统计方法')
-        result = invoke(led.read_template_admission, timeout=3)
-        snapshot = (result.raw.get('result') or {}).get('sample')
-        with self.lock:
-            current = self._target(instance_id)
-            if (self.generation != generation or self.writer_id != writer or self.control is not control
-                    or path != self._periodic_template_path(current)
-                    or result.fixture or not result.completed or result.service_instance != self.client.service_instance
-                    or result.device_id != target['id'] or result.instance_id != instance_id or not result.request_id
-                    or not isinstance(snapshot, dict) or snapshot.get('schema') != PERIODIC_TEMPLATE_SCHEMA
-                    or snapshot.get('path') != path):
-                self._error('PERIODIC_TEMPLATE_SNAPSHOT_MISMATCH', '周期模板统计与原设备或控制权不符')
-            return dict(uid=target['uid'], instance_id=instance_id, service_instance=result.service_instance,
-                        route=path, writer_id=writer, sample=snapshot, receipt=result_receipt(result))
+    def submit_template(self, *args, **kwargs):
+        self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
 
     def frame(self, body):
         """Queue a frame on the current frame stream and return its receipt.
@@ -993,9 +920,14 @@ class FinnoxProducer:
             FinnoxError: The writer, input frame or active mode is invalid.
         """
         with self.lock:
+            service = self._check_epoch()
+            if self.control is not None and service['connected'] and not service['online']:
+                # Short same-instance offline: hold frames, keep the writer (R7).
+                self.skipped += 1
+                return {'accepted': False, 'reason': 'SERVICE_OFFLINE', 'sent': self.sent, 'skipped': self.skipped}
             target = self._target(body.get('instance_id'))
-            self._require_admission(mode='frame', active=True)
-            if not features(target)['canvas']:
+            self._require_admission(active=True)
+            if not frame_available(target):
                 self._error('LED_FRAME_UNAVAILABLE', '当前设备未开放实时画板输出')
             if not (self.active and self.control):
                 self._error('NO_WRITER', '画板尚未取得 Finnox 输出控制权')
@@ -1021,20 +953,8 @@ class FinnoxProducer:
                         reason='FRAME_EXPIRED' if receipt.reason == 'FRAME_EXPIRED_OR_FUTURE' else receipt.reason,
                         sent=self.sent, skipped=self.skipped)
 
-    def pulse(self, period_ms, depth_percent, instance_id, *, expected_writer_id):
-        with self.lock:
-            target = self._target(instance_id)
-            self._require_admission(mode='effect', active=True)
-            if not features(target)['pulse']:
-                self._error('LED_PULSE_UNAVAILABLE', '当前设备未开放两次暗闪')
-            if not (self.active and self.control):
-                self._error('NO_WRITER', '暗闪需要模板模式和有效控制权')
-            if not expected_writer_id or expected_writer_id != self.writer_id:
-                self._error('NO_WRITER', '原灯光控制权已结束，本次暗闪未下发')
-            if type(period_ms) is not int or not 300 <= period_ms <= 14500 or type(depth_percent) is not int or not 0 <= depth_percent <= 100:
-                self._error('INVALID_ARGUMENT', '暗闪周期300–14500ms，深度0–100%')
-            self._record(invoke(self.control.pulse, depth_percent=depth_percent, period_ms=period_ms))
-            return self.snapshot(poll=False)
+    def pulse(self, *args, **kwargs):
+        self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
 
     def _stop_full(self, *, engineering_readback=False):
         self.active = False
@@ -1048,7 +968,10 @@ class FinnoxProducer:
 
     def _stop_recorded(self, cause, *, engineering_readback=False):
         started = time.monotonic()
+        access = (self.device.get('network') or {}).get('access') or {}
         record = dict(cause=cause, writer_id=self.writer_id, instance_id=self.device['instance_id'],
+                      page_id=self.browser_page, uid=self.device['uid'], route=access.get('current_control_path'),
+                      service_instance=self.client.service_instance,
                       last_page_seen_ms=round((started - self.browser_seen) * 1000))
         try:
             return self._stop_full(engineering_readback=engineering_readback)
@@ -1115,7 +1038,7 @@ class FinnoxProducer:
             service = self._check_epoch()
             record = self._route_shutdown_view(service)
             if not record or record['instance_id'] != instance_id or not record['readback_available']:
-                self._error('SHUTDOWN_READBACK_UNAVAILABLE', '当前没有可从原接收机核验的关断记录')
+                self._error('SHUTDOWN_READBACK_UNAVAILABLE', '当前没有可从原 2.4G 接收机 核验的关断记录')
             generation = self.generation
         current, evidence = self.client.read_wireless_release_state(
             record['wireless_route'], service=record['service_instance'], generation=generation,
@@ -1166,7 +1089,7 @@ class FinnoxProducer:
         boots = {str(boot) for boot in (record.get('boot'), (target.get('driver_identity') or {}).get('boot'),
                                        prior.get('target_boot') if pinned else None, returned) if boot}
         if len(boots) > 1 or record.get('identity_mismatch'):
-            record['readback_error'] = dict(code='STALE_DEVICE', message='原关断的灯板标识或启动代不一致')
+            record['readback_error'] = dict(code='STALE_DEVICE', message='原关断的 LED Module 标识或启动代不一致')
             return
         if boots:
             record['boot'] = boots.pop()
@@ -1176,7 +1099,7 @@ class FinnoxProducer:
             evidence = self._read_evidence(status_only=True, instance_id=record['instance_id'])
             if (evidence['service_instance'] != record['service_instance']
                     or evidence['uid'] != target['uid'] or evidence['route'] != path):
-                self._error('STALE_DEVICE', '状态读取与原灯板或路径不符')
+                self._error('STALE_DEVICE', '状态读取与原 LED Module 或路径不符')
             record['readback'] = evidence
             record['readback_path'] = 'original_instance'
         except FinnoxError as error:
@@ -1211,7 +1134,7 @@ class FinnoxProducer:
             if (generation != self.generation or self.client.service_instance != record['service_instance']
                     or current.get('instance_id') != instance or current.get('id') != target['id']
                     or current.get('uid') != target['uid'] or not self._matches_route(current)):
-                self._error('STALE_DEVICE', '控制权读取期间灯板实例或路径已改变')
+                self._error('STALE_DEVICE', '控制权读取期间 LED Module 实例或路径已改变')
             self.device = current
             self.devices = [current if item['id'] == current['id'] else item for item in self.devices]
             led = current.get('led') or {}
@@ -1225,7 +1148,7 @@ class FinnoxProducer:
     def evidence(self, *, status_only=False, periodic_frame=False):
         """Read current device facts through the registered SDK operations."""
         if not self.require_real:
-            self._error('REAL_DEVICE_REQUIRED', '采样需要以 --require-real 启动 Studio')
+            self._error('REAL_DEVICE_REQUIRED', '采样需要以 --require-real 启动 LED Studio')
         return self._read_evidence(status_only=status_only, periodic_frame=periodic_frame)
 
     def _check_status_retry_writer(self, target, trace, generation, writer, stream, route):
@@ -1455,7 +1378,7 @@ class FinnoxProducer:
                     or observed.get('instance_id') != instance or observed.get('uid') != target['uid']):
                 self._error('STALE_SERVICE', '读取期间 Finnox 服务实例已改变')
             if not self._matches_route(observed):
-                self._error('LED_ROUTE_UNAVAILABLE', '读取期间灯板的实际控制路径已改变')
+                self._error('LED_ROUTE_UNAVAILABLE', '读取期间 LED Module 的实际控制路径已改变')
             if trace.get('status_read_attempts'):
                 for device in (current, observed):
                     self._check_status_retry_writer(device, trace, generation, writer, retry[1], retry[0])
@@ -1477,11 +1400,11 @@ class FinnoxProducer:
             uid, instance = parent.get('host_uid'), parent.get('host_instance_id')
             via = (target.get('connection') or {}).get('via_device_id')
             if not uid or not instance or not via or parent.get('host_device_id') != via:
-                self._error('LINK_TELEMETRY_UNAVAILABLE', '当前无线灯板缺少已验证的 USB 接收机实例')
+                self._error('LINK_TELEMETRY_UNAVAILABLE', '当前无线 LED Module 缺少已验证的 2.4G 接收机 实例')
             handle = invoke(self.client.sdk.device, uid, timeout=2)
             target = handle.info.raw
             if target.get('id') != via or target.get('instance_id') != instance:
-                self._error('STALE_LINK_TELEMETRY', '无线灯板的 USB 接收机实例已变化')
+                self._error('STALE_LINK_TELEMETRY', '无线 LED Module 的 2.4G 接收机 实例已变化')
         access = (target.get('network') or {}).get('access') or {}
         if (target.get('fixture') is not False or access.get('usb_connected') is not True
                 or 'network.telemetry.get' not in available_operations(target)):
@@ -1565,7 +1488,7 @@ class FinnoxProducer:
         """Turn off the current output and return the resulting snapshot.
 
         Args:
-            instance_id: Instance ID of the lamp that started this output.
+            instance_id: Instance ID of the LED Module that started this output.
             expected_writer_id: Optional guard against newer writers.
             engineering_readback: Request additional device readback where available.
             browser_page: Page identity if this is a page-scoped request.
@@ -1587,7 +1510,7 @@ class FinnoxProducer:
                     and released['service_instance'] == self.client.service_instance
                     and expected_writer_id in (None, released['writer_id'])):
                 return self.snapshot(poll=False)
-            target = self._target(instance_id)
+            target = self._target(instance_id, releasing=True)
             if browser_page and self.control and self.browser_page != browser_page:
                 self._error('NO_WRITER', '该标签页没有当前灯光控制权')
             if expected_writer_id is not None and (not self.control or self.writer_id != expected_writer_id):
@@ -1617,7 +1540,8 @@ class FinnoxProducer:
             self._check_epoch()
             if (self.active or self.control) and self.device:
                 try:
-                    self.stop(self.device["instance_id"])
+                    self.stop(self.device["instance_id"], browser_page=self.browser_page,
+                              browser_cause='launcher_exit')
                 except FinnoxError:
                     self.active = False
             self.client.close()

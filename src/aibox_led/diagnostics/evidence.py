@@ -1,6 +1,6 @@
-# File version: 0.3.34
+# File version: 0.3.56
 # SPDX-License-Identifier: MIT
-"""Bounded soak journals, shared by installed Studio and the browser runner."""
+"""Bounded soak journals, shared by installed LED Studio and the browser runner."""
 
 from contextlib import ExitStack, contextmanager
 import errno
@@ -44,7 +44,8 @@ def compact_input(line):
     receipt = row.get("receipt") or {}
     response = receipt.get("response") or {}
     result = response.get("result") or {}
-    if (receipt.get("reason") or response.get("error") or result.get("reason") or result.get("recovery")
+    if (receipt.get("reason") or receipt.get("readback_attempts") or response.get("error")
+            or result.get("reason") or result.get("recovery")
             or (event == "admission" and (receipt.get("status"), result.get("status")) != ("ACCEPTED", "ACCEPTED"))
             or (event == "outcome" and (receipt.get("status"), result.get("mcu_admitted")) != ("COMPLETED", True))
             or (result.get("device_result") or {}).get("code", 0) != 0):

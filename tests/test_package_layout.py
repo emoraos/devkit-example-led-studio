@@ -1,4 +1,4 @@
-# File version: 0.3.34
+# File version: 0.3.55
 # SPDX-License-Identifier: MIT
 """Exercise legacy and functional imports plus the packaged web boundary."""
 
@@ -68,15 +68,18 @@ def test_lamp_scope_closes_resources_when_the_caller_raises(monkeypatch):
 
     class Producer:
         def __init__(self, client, **options):
-            self.state = {"selected": {"instance_id": "example-instance"}, "writer_id": "writer",
-                          "driver_settings": {"revision": "1", "effective": {"mode": "effect"}}}
+            self.state = {"selected": {"instance_id": "example-instance", "led": {"stream_id": "stream"}}, "writer_id": "writer",
+                          "driver_settings": {"revision": "1", "effective": {"mode": "frame"}}}
 
         def snapshot(self):
             return self.state
 
         def start(self, settings, instance, *, settings_revision):
-            calls.append(("start", settings["color"], instance, settings_revision))
+            calls.append(("start", settings["brightness"], instance, settings_revision))
             return self.state
+
+        def frame(self, body):
+            calls.append(("frame", body["instance_id"], body["stream_id"], body["sequence"]))
 
         def close(self):
             calls.append(("producer close",))
@@ -85,11 +88,12 @@ def test_lamp_scope_closes_resources_when_the_caller_raises(monkeypatch):
     monkeypatch.setattr(session, "FinnoxProducer", Producer)
     with pytest.raises(RuntimeError, match="application error"):
         with open_lamp("app-access.json", "112233445566778899AABBCC") as lamp:
-            lamp.solid("#ff6400")
+            lamp.frame([255, 100, 0] * 64)
             raise RuntimeError("application error")
     assert calls == [
         ("connect", "app-access.json", False),
-        ("start", [255, 100, 0], "example-instance", "1"),
+        ("start", 255, "example-instance", "1"),
+        ("frame", "example-instance", "stream", 0),
         ("producer close",),
         ("disconnect",),
     ]

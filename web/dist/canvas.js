@@ -1,8 +1,7 @@
-// File version: 0.3.35
+// File version: 0.3.55
 // SPDX-License-Identifier: MIT
 import {rainbow,luminance} from './rainbow.js';
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
-const wrap = v => (v % 1 + 1) % 1;
 export class Comet {
   constructor() {
     this.radius=2; this.decay=.85; this.wavelength=128; this.colorPeriod=.6;
@@ -83,25 +82,4 @@ export function softenColors(source,width=8,height=8) {
     for(let c=0;c<3;c++)result[at*3+c]=Math.round(clamp(color[c]*ys[at]/weightY,0,255));
   }
   return result;
-}
-export function effectFrame(settings, elapsed) {
-  const out=new Uint8Array(192), phase=wrap(elapsed/(settings.period_ms/1000)), effect=settings.effect;
-  if(effect==='off')return out;
-  const light=effect==='breath'?(1-Math.cos(phase*Math.PI*2))/2:1;
-  for(let y=0;y<8;y++)for(let x=0;x<8;x++) {
-    // The first LED is at the lower left. Chain order goes up each column.
-    const physical=x*8+(7-y);
-    const spatial=wrap(phase*settings.direction+physical*settings.form/64);
-    let value=settings.color, scalar=light;
-    if(['chase','gradient','wave'].includes(effect)) {
-      if(settings.palette==='rgb') {
-        const at=spatial*3, index=Math.floor(at), f=at-index;
-        value=[0,1,2].map(c=>255*((c===index?1-f:0)+(c===(index+1)%3?f:0)));
-      } else { const f=1-Math.abs(spatial*2-1); value=settings.color.map((v,c)=>v*(1-f)+settings.color2[c]*f); }
-    }
-    if(effect==='chase')scalar=(physical-Math.floor(wrap(phase*settings.direction)*64)+64)%64<settings.form?1:0;
-    if(effect==='wave')scalar=(1-Math.cos(spatial*Math.PI*2))/2;
-    value.forEach((v,c)=>{out[(y*8+x)*3+c]=Math.round(v*settings.brightness/255*scalar);});
-  }
-  return out;
 }

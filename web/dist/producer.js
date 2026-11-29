@@ -1,6 +1,7 @@
-// File version: 0.3.36
+// File version: 0.3.55
 // SPDX-License-Identifier: MIT
 // Browser transport for the local producer. MQTT credentials stay in Python.
+import {connectionState} from './connection-state.js';
 import {errorText, hasText, t} from './i18n.js';
 
 function resultStatus(status) {
@@ -15,6 +16,12 @@ function describeResult(status, result, commandId) {
 
 export function errorMessage(error) {
   const cleanup = error?.startup_cleanup;
+  if (error?.code === 'NO_WRITER' && error.studio_operation === 'start' && !cleanup)
+    return t('resultRef', t('startWriterUnconfirmed'), error.code);
+  if (error?.code === 'LED_ORIGINAL_RESULT_PENDING' && !cleanup) {
+    const original = error.result?.result?.original_operation?.operation;
+    return original ? errorText(error) + ' · ' + t('operation', original) : errorText(error);
+  }
   if (!cleanup) return errorText(error);
   const start = error.result?.result, release = error.release_result;
   const releaseResult = release?.response?.result;
@@ -37,7 +44,9 @@ function shutdownResults(record, writer) {
   const result = release?.response?.result;
   const confirmed = release?.status === 'APPLIED' && release.device_applied === true;
   const label = release?.status === 'APPLIED' && !confirmed ? t('unconfirmed') : resultStatus(release?.status);
+  const start = record.start_receipt;
   return {receipt:describeResult(label, result),
+    ...(start && {start:describeResult(resultStatus(record.start_status), start, start.command_id || start.request_id)}),
     readback:stopReadback(result?.output_stopped, writer ?? record.writer_readback)};
 }
 
@@ -52,25 +61,38 @@ function routeShutdownResults(loss, release, writer) {
   return {receipt, readback:stopReadback(loss.output_stopped, writer ?? loss.writer_readback)};
 }
 
-function lampDisplayKey(lamp) {
-  if (!lamp) return null;
-  const uid = /^[a-f0-9]{24}$/i.test(lamp.uid) ? lamp.uid.toUpperCase() : null;
-  const identity = uid ?? lamp.id ?? lamp.instance_id;
-  return identity ? JSON.stringify([lamp.fixture, uid !== null, identity]) : null;
-}
-
-export function firstTemplateReceipt(first) {
-  const receipt = first?.receipt;
-  if (!receipt) return null;
-  if (receipt.fixture === true) return t('simulatedOutput');
-  const original = receipt.original_operation?.operation;
-  const status = receipt.status === 'APPLIED' && (receipt.device_applied !== true || !original)
-    ? t('unconfirmed') : resultStatus(receipt.status);
-  return describeResult(status, receipt, receipt.command_id || receipt.request_id);
-}
-
 function localError(code) {
   return Object.assign(Error(errorText({code})), {code});
+}
+
+export function settingsNotice(state) {
+  if (state === 'unconfigured') return 'chooseSettings';
+  if (state === 'requires_validation') return 'checkingSettings';
+  return 'settingsUnavailable';
+}
+
+const routeNotices = new Map([
+  ['receiver_unavailable', 'wirelessReceiverUnavailable'],
+  ['receiver_reconnecting', 'wirelessReceiverReconnecting'],
+  ['different_network', 'wirelessDifferentNetwork'],
+]);
+
+export function outputRouteStatus(device) {
+  const access = device?.network?.access ?? {};
+  if (!Object.hasOwn(access, 'control_block_reason') && !Object.hasOwn(access, 'wireless_receiver')) {
+    return {notice:routeNotices.get(device?.studio_output_route_blocker),
+      receiverId:device?.connection?.via_device_id};
+  }
+  const receiver = access.wireless_receiver;
+  let notice = 'controlRouteUnknown';
+  if (access.mode === 'unknown' || (access.mode === 'wireless' && access.mode_saved !== true)) {
+    notice = 'controlModeUnverified';
+  } else if (access.mode === 'wireless' && access.current_control_path === 'none' && access.business_ready === false) {
+    const reason = access.control_block_reason;
+    notice = reason === 'receiver_unavailable' && receiver?.state === 'not_ready'
+      ? 'wirelessReceiverNotReady' : routeNotices.get(reason) ?? notice;
+  }
+  return {notice, receiverId:receiver?.device_id};
 }
 
 export class Producer extends EventTarget {
@@ -82,25 +104,41 @@ export class Producer extends EventTarget {
     this.lastAck = {}; this.settings = null; this.stopped = false;
     this.pageId = pageId;
     this.pageOwnsWriter = true;
+    this.linkMemory = new Map(); this.linkState = 'disconnected';
     if (!previewOnly) this.timer = setInterval(() => this.poll(), 500);
   }
   changed() { this.dispatchEvent(new Event('change')); }
+  // Label only (D4). Without a current row (no lamp, Finnox offline, Studio
+  // unreachable) the lamp counts as unseen, so its next route starts a new 3 s.
+  observeLink(row) {
+    if (!row) this.linkMemory.clear();
+    this.linkState = row ? connectionState(row, performance.now(), this.linkMemory) : 'disconnected';
+  }
   note(text) { this.dispatchEvent(new CustomEvent('note', {detail:text})); }
   async api(path, body, exitCause) {
     const headers = {};
-    const heartbeat = path === 'status' && !this.stopped && !this.stopInFlight && !this.exitInFlight && !globalThis.document?.hidden;
+    // A live background tab still owns its writer. The server expires the
+    // writer only if this page actually stops delivering heartbeats.
+    const heartbeat = path === 'status' && !this.stopped && !this.stopInFlight && !this.exitInFlight;
     if (this.pageId && (heartbeat || path === 'start' || path === 'stop')) headers['X-Studio-Page'] = this.pageId;
     if (exitCause) headers['X-Studio-Exit'] = exitCause;
-    const response = await fetch('/api/' + path, body === undefined ? {cache:'no-store', headers} : {
-      method:'POST', headers:{...headers,'Content-Type':'application/json'}, body:JSON.stringify(body),
-      keepalive:Boolean(exitCause)
-    });
-    const value = await response.json();
+    let response, value;
+    try {
+      response = await fetch('/api/' + path, body === undefined ? {cache:'no-store', headers} : {
+        method:'POST', headers:{...headers,'Content-Type':'application/json'}, body:JSON.stringify(body),
+        keepalive:Boolean(exitCause)
+      });
+    } catch { throw localError('STUDIO_HTTP_UNREACHABLE'); }
+    try { value = await response.json(); }
+    catch { throw localError('STUDIO_HTTP_ERROR'); }
+    if (!value || typeof value !== 'object') throw localError('STUDIO_HTTP_ERROR');
     if (!response.ok) {
+      if (!value.error?.code) throw localError('STUDIO_HTTP_ERROR');
       const error = Error(errorMessage(value.error));
       error.code = value.error?.code; error.detail = value.error; throw error;
     }
-    if(value.schema === 'finnox.led.producer/1')this.adopt(value);
+    if (value.schema === 'finnox.led.producer/1' && value.service && value.features) this.adopt(value);
+    else if (path === 'status') throw localError('STUDIO_HTTP_ERROR');
     return value;
   }
   adopt(value) {
@@ -108,33 +146,33 @@ export class Producer extends EventTarget {
     if (revision < (this.snapshotRevision ?? 0n)) return;
     this.snapshotRevision = revision;
     const previous = this.selected?.instance_id, reattaching = this.reattachingUid;
+    const previousNotice = outputRouteStatus(this.selected).notice;
     const previouslyConfigured = Boolean(this.driverSettings);
     this.service = value.service; this.selected = value.selected; this.devices = value.devices;
     this.connected = value.service.connected; this.online = value.service.online;
     const driver = value.driver_settings;
+    const output = driver?.effective;
+    const access = value.selected?.network?.access ?? {};
+    this.route = access.current_control_path ?? value.route;
     this.driverSettings = this.connected && this.online && value.ready === true && this.selected &&
-      (driver?.instance_id == null || driver.instance_id === this.selected.instance_id) &&
-      (driver?.state == null || driver.state === 'active') ? driver : null;
-    // A change of route generation keeps this lamp's layout. Output
-    // commands still use the current configuration and connection.
-    const identity = lampDisplayKey(this.selected);
-    if (identity && identity !== this.displayIdentity) {
-      this.displayIdentity = identity;
-      this.lastDisplayMode = null;
-    }
-    if (identity && this.mode && !this.stopInFlight) this.lastDisplayMode = this.mode;
+      output?.mode === 'frame' && [25, 50].includes(output.fps) &&
+      (driver.instance_id == null || driver.instance_id === this.selected.instance_id) &&
+      (driver.state == null || driver.state === 'active') ? driver : null;
+    this.driverSettingsState = value.driver_settings_state;
+    this.adapterDetailsPending = value.adapter_details_pending === true;
+    this.frameSettingsRequired = value.frame_settings_required === true || output?.mode === 'effect';
     this.reattachingUid = value.reattaching_uid;
     this.activeControlApi = value.active_control_api === true;
-    this.active = value.active; this.claimed = Boolean(value.claimed);
+    this.active = Boolean(value.active && this.driverSettings); this.claimed = Boolean(value.claimed);
     this.writerId = value.writer_id; this.sent = value.sent; this.skipped = value.skipped;
     this.pageOwnsWriter = value.browser_page === undefined || value.browser_page === this.pageId;
     this.exitOwner = this.pageOwnsWriter && value.writer_id && this.selected?.instance_id ?
       {instance_id:this.selected.instance_id, expected_writer_id:value.writer_id} : null;
-    this.capabilities = value.features; this.missing = value.missing;
+    this.capabilities = {canvas:value.features?.canvas === true};
+    this.missing = value.missing;
     this.settings = value.settings;
     this.lastAck = value.last_result || {};
     this.lastCommand = value.last_command || {};
-    this.firstTemplate = value.first_template ?? null;
     const release=this.lastRelease=value.last_release;
     this.routeShutdown=value.route_shutdown;
     const stop=this.routeShutdown ?? release, led=this.selected?.led;
@@ -143,7 +181,7 @@ export class Producer extends EventTarget {
     const writer=sameDevice && led ? (led.writer===null ? {writer_id:null} :
       led.writer?.writer_id ? {writer_id:led.writer.writer_id} : null) : null;
     this.stopWriter = writer;
-    this.route = value.selected?.network?.access?.current_control_path ?? value.route;
+    this.observeLink(this.connected && this.online ? value.selected : null);
     this.status = {ready:value.ready, fixture:value.selected?.fixture,
       light:value.selected?.light, led:value.selected?.led, connection:value.selected?.connection,
       error:value.error,
@@ -151,15 +189,16 @@ export class Producer extends EventTarget {
         (value.selected?.led?.native?.status_valid === true || value.selected?.light?.valid === true)};
     const verifiedSuccessor=release?.readback_path==='verified_wireless_route' &&
       previous===release.instance_id && this.selected?.instance_id===release.readback?.instance_id;
-    if (this.reattachingUid && !this.ready && !reattaching)
-      this.note('reconnectLamp');
+    const routeNotice = outputRouteStatus(this.selected).notice;
+    if (this.reattachingUid && !this.ready && (!reattaching || (routeNotice && !previousNotice)))
+      this.note(routeNotice ? null : 'reconnectLamp');
     else if (this.reattachingUid && this.ready && this.driverSettings && !previouslyConfigured)
-      this.note('rejoined');
+      this.note(this.supports(this.mode) ? 'rejoined' : null);
     else if (this.reattachingUid && this.ready && !this.driverSettings &&
              (!reattaching || previous !== this.selected?.instance_id || previouslyConfigured))
-      this.note('newSettings');
+      this.note(null);
     else if (!this.reattachingUid && previous && previous !== this.selected?.instance_id && !verifiedSuccessor)
-      this.note('selectionChanged');
+      this.note(this.ready && this.supports(this.mode) ? 'selectionChanged' : null);
     this.changed();
   }
   async connect() {
@@ -174,11 +213,21 @@ export class Producer extends EventTarget {
   async poll() {
     if (this.polling || this.stopped) return;
     this.polling = true;
-    try { await this.api('status'); }
+    try {
+      await this.api('status');
+      if (this.statusPollFailed) {
+        this.statusPollFailed = false;
+        this.note(this.reattachingUid && this.ready && this.supports(this.mode) ? 'rejoined' : null);
+        this.changed();
+      }
+    }
     catch (error) {
       this.connected = this.active = this.claimed = false;
+      this.observeLink(null);
       this.driverSettings = null;
       this.stopWriter = null;
+      this.status = {...this.status, error:null};
+      this.statusPollFailed = true;
       this.note(error); this.changed();
     } finally { this.polling = false; }
   }
@@ -189,48 +238,23 @@ export class Producer extends EventTarget {
       this.status.led.writer.writer_id !== this.writerId));
   }
   supports(mode) { return this.capabilities[mode] === true; }
-  get mode() {
-    const mode = this.driverSettings?.effective?.mode;
-    return mode === 'frame' ? 'canvas' : mode === 'effect' ? 'effect' : null;
-  }
-  get displayMode() { return this.lastDisplayMode ?? null; }
-  async effectCommand(path, body) {
-    const writer = this.writerId, admission = this.driverSettings, service = this.service?.service_instance;
-    const previous = this.effectInFlight;
-    if (path === 'update') this.latestEffectUpdate = body;
-    const command = (async () => {
-      if (previous) await previous.catch(() => {});
-      const delay = (this.effectReadyAt ?? 0) - performance.now();
-      if (delay > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(delay)));
-      if (path === 'update' && this.latestEffectUpdate !== body) return;
-      if (!this.active || !this.pageOwnsWriter || this.stopInFlight || this.exitInFlight || this.stopped ||
-          !this.ready || this.mode !== 'effect' || writer !== this.writerId ||
-          body.instance_id !== this.selected?.instance_id || service !== this.service?.service_instance ||
-          admission?.revision !== this.driverSettings?.revision)
-        throw localError('NO_WRITER');
-      try { return await this.api(path, body); }
-      finally { this.effectReadyAt = performance.now() + admission.effective.period_us / 1000; }
-    })();
-    this.effectInFlight = command;
-    try { return await command; }
-    finally { if (this.effectInFlight === command) this.effectInFlight = null; }
-  }
+  get mode() { return this.driverSettings ? 'canvas' : null; }
   async start(settings) {
     if (!this.ready || this.stopped || this.exitInFlight) throw localError('DEVICE_UNAVAILABLE');
     if (this.active || this.startInFlight || this.stopInFlight) throw localError('OUTPUT_ACTIVE');
     if (!this.supports(this.mode)) throw localError('LED_SETTINGS_NOT_ACTIVE');
     const instanceId = this.selected.instance_id, admission = this.driverSettings;
     this.starting = this.mode;
-    this.firstTemplate = null;
     // Capture START independently of delayed edits and change listeners.
     const start = this.api('start', {settings, instance_id:instanceId, settings_revision:admission.revision});
     this.startInFlight = start;
     this.changed();
     try {
-      const reply = await start;
-      if (reply.active && this.active && this.starting === 'effect')
-        this.effectReadyAt = performance.now() + admission.effective.period_us / 1000;
+      await start;
       this.revision++;
+    } catch (error) {
+      if (error.detail) error.detail = {...error.detail, studio_operation:'start'};
+      throw error;
     } finally {
       this.starting = null;
       this.startInFlight = null;
@@ -255,13 +279,10 @@ export class Producer extends EventTarget {
     if (!this.active) { this.settings = {...settings}; this.changed(); return; }
     if (!this.pageOwnsWriter) return;
     if (!this.ready || !this.supports(this.mode)) throw localError('LED_SETTINGS_CHANGED');
-    if (this.mode === 'effect' && !this.effectInFlight &&
-        JSON.stringify(settings) === JSON.stringify(this.settings)) return;
     const body = {settings, instance_id:this.selected.instance_id,
       settings_revision:this.driverSettings.revision,
       expected_writer_id:this.writerId ?? undefined};
-    if (this.mode === 'effect') await this.effectCommand('update', body);
-    else await this.api('update', body);
+    await this.api('update', body);
     this.revision++;
   }
   frame(rgb) {
@@ -283,13 +304,10 @@ export class Producer extends EventTarget {
     }).finally(() => { this.frameBusy = false; });
     return true;
   }
-  async pulse(period_ms, depth_percent) {
-    await this.effectCommand('pulse', {period_ms, depth_percent, instance_id:this.selected.instance_id,
-      expected_writer_id:this.writerId ?? undefined});
-  }
   async stop(cause = 'click') {
     if (this.stopInFlight) return this.stopInFlight;
     if (!this.selected || !this.pageOwnsWriter || (cause !== 'click' && !this.exitOwner)) return;
+    this.startEdit = null;
     const owner = this.exitOwner ?? {instance_id:this.selected.instance_id};
     this.stopInFlight = this.api('stop', owner, cause);
     this.changed();
@@ -300,8 +318,9 @@ export class Producer extends EventTarget {
     if (this.exitInFlight) return this.exitInFlight;
     const start = this.startInFlight;
     if (!this.exitOwner && !start) return;
+    this.startEdit = null;
     const exiting = (async () => {
-      // A live page may still get the START reply after it becomes hidden.
+      // A cached page may still get the START reply after navigation.
       // The server timeout covers a closed page that cannot get this reply.
       if (!this.exitOwner && start) await start.catch(() => {});
       if (this.exitOwner) return this.stop(cause);

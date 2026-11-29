@@ -1,4 +1,4 @@
-# File version: 0.3.32
+# File version: 0.3.56
 # SPDX-License-Identifier: MIT
 """Browser contract tests with synthetic devices and a local static server."""
 
@@ -12,7 +12,7 @@ from playwright.sync_api import expect, sync_playwright
 import pytest
 
 
-DIST = Path(__file__).resolve().parents[1] / 'web/dist'
+DIST = Path(os.getenv('STUDIO_TEST_DIST', Path(__file__).resolve().parents[1] / 'web/dist'))
 
 
 @pytest.fixture
@@ -50,13 +50,14 @@ def test_offline_preview_without_device_api(page):
     assert browser.evaluate('document.documentElement.scrollWidth === innerWidth')
 
 
-@pytest.mark.parametrize('mode', ['frame', 'effect'])
-def test_mode_controls_and_receipts_keep_their_meaning_in_both_languages(page, mode):
+def test_frame_controls_and_receipts_keep_their_meaning_in_both_languages(page):
+    mode = 'frame'
     browser, url = page
     target = dict(id='example-lamp', instance_id='example-instance', name='Example Lamp', fixture=False,
-                  led_profile={'effects':['solid', 'breath'], 'template_transition_max_ms':0},
+                  led_profile={'modes':['frame'], 'frame_available':True},
                   led={'mode':mode, 'writer':None})
-    settings = {'revision':'1','effective':{'mode':mode,'fps':25,'period_us':40_000,'reservation':None}}
+    fps = 25 if mode == 'frame' else 5
+    settings = {'revision':'1','effective':{'mode':mode,'fps':fps,'period_us':1_000_000 // fps,'reservation':None}}
     state = dict(schema='finnox.led.producer/1', service=dict(connected=True, online=True, service_instance='example-service'),
                  ready=True, active=False, selected=target, driver_settings=settings, active_control_api=True,
                  devices=[target], features=dict(canvas=mode=='frame', effect=mode=='effect', pulse=mode=='effect'))
@@ -85,36 +86,30 @@ def test_mode_controls_and_receipts_keep_their_meaning_in_both_languages(page, m
 
     browser.route('**/api/**', endpoint)
     browser.goto(url)
-    expect(browser.locator('#driver-mode')).to_have_text('Live frames' if mode=='frame' else 'On-device effects')
+    expect(browser.locator('#driver-mode')).to_have_text('Live frames')
     expect(browser.locator('#driver-fps')).to_have_text('25 Hz')
-    expect(browser.locator('#pulse-controls')).to_be_visible(visible=mode=='effect')
-    expect(browser.locator('#comet-controls')).to_be_visible(visible=mode=='frame')
-    expect(browser.locator('#effect-controls')).to_be_visible(visible=mode=='effect')
-    if mode == 'effect':
-        expect(browser.locator('#effect option[value="chase"]')).to_have_js_property('disabled', True)
-        expect(browser.locator('#transition')).to_be_disabled()
+    expect(browser.locator('#driver-rate-label')).to_have_text('Frame rate')
+    expect(browser.locator('#pulse-controls')).to_have_count(0)
+    expect(browser.locator('#effect-controls')).to_have_count(0)
+    expect(browser.locator('#comet-controls')).to_be_visible()
     browser.locator('#start').click()
-    expect(browser.locator('#notice')).to_contain_text('The lamp is busy.')
+    expect(browser.locator('#notice')).to_contain_text('The LED Module is busy.')
     expect(browser.locator('#notice')).not_to_contain_text('Opaque backend reason')
     browser.locator('#language').select_option('zh-CN')
-    expect(browser.locator('#notice')).to_contain_text('灯板正忙')
-    expect(browser.locator('#driver-mode')).to_have_text('逐帧画面' if mode=='frame' else '灯板灯效')
+    expect(browser.locator('#notice')).to_contain_text('LED Module 正忙')
+    expect(browser.locator('#driver-mode')).to_have_text('逐帧画面')
     expect(browser.locator('#driver-fps')).to_have_text('25 Hz')
 
+    expect(browser.locator('#driver-rate-label')).to_have_text('帧率')
     start_blocked = False
     browser.locator('#start').click()
     expect(browser.locator('#stop')).to_be_enabled()
     browser.locator('summary').click()
     expect(browser.locator('#driver-period')).to_have_text('40,000 µs')
-    if mode == 'frame':
-        expect(browser.locator('#output-state')).to_have_text('驱动已提交画面 · 当前输出待确认')
-        expect(browser.locator('#output-proofs')).to_have_text('未知')
-        browser.wait_for_function('window.ledStudio.producer.sequence > 0')
-        assert any(operation=='frame' and len(body['rgb'])==192 for operation,body in calls)
-    else:
-        browser.locator('#pulse').click()
-        expect(browser.locator('#notice')).to_have_text('已提交两次暗闪。')
-        assert any(operation=='pulse' and body['period_ms']==500 and body['depth_percent']==50 for operation,body in calls)
+    expect(browser.locator('#output-state')).to_have_text('驱动已提交画面 · 当前输出待确认')
+    expect(browser.locator('#output-proofs')).to_have_text('未知')
+    browser.wait_for_function('window.ledStudio.producer.sequence > 0')
+    assert any(operation=='frame' and len(body['rgb'])==192 for operation,body in calls)
     starts = sum(operation=='start' for operation,_ in calls)
     browser.locator('#language').select_option('en')
     assert sum(operation=='start' for operation,_ in calls)==starts
@@ -123,3 +118,203 @@ def test_mode_controls_and_receipts_keep_their_meaning_in_both_languages(page, m
     expect(browser.locator('#shutdown-readback')).to_have_text('Output stopped · Control released')
     browser.locator('#language').select_option('zh-CN')
     expect(browser.locator('#shutdown-receipt')).to_have_text('已执行（设备原号 12）')
+
+
+def frame_browser_state(fps=25):
+    target = dict(id='test-lamp', uid='1' * 24, instance_id='first-route', fixture=False,
+                  connection={'state':'connected'}, network={'access':{'current_control_path':'usb','mode':'wired','business_ready':True}},
+                  led_profile={'modes':['frame'], 'frame_available':True},
+                  led={'mode':'frame', 'writer':None})
+    return dict(schema='finnox.led.producer/1',
+                service=dict(connected=True, online=True, service_instance='test-service'),
+                ready=True, selected=target, devices=[target], active=False, active_control_api=True,
+                driver_settings=dict(state='active', instance_id=target['instance_id'], revision='1',
+                    effective=dict(mode='frame', fps=fps, period_us=1_000_000//fps)),
+                driver_settings_state='active', features=dict(canvas=True))
+
+
+@pytest.mark.parametrize('path', ['usb', 'wireless'])
+def test_legacy_selection_shows_frames_and_preserves_original_stop(page, path):
+    browser, url = page
+    state = frame_browser_state()
+    target = state['selected']
+    target['network']['access'].update(current_control_path=path, mode='wired' if path=='usb' else 'wireless')
+    state['driver_settings']['effective'].update(mode='effect',fps=5,period_us=200000)
+    state['features'] = dict(canvas=False,effect=True,pulse=True)
+    target['led']['writer'] = {'writer_id':'original'}
+    state.update(active=True, claimed=True, writer_id='original')
+    writes = []
+
+    def endpoint(route):
+        operation = route.request.url.rsplit('/', 1)[-1]
+        if operation in ('stop', 'start', 'update', 'pulse', 'frame'):
+            writes.append((operation, route.request.post_data_json))
+        if operation == 'stop':
+            target['led']['writer'] = None
+            state.update(active=False, claimed=False, writer_id=None)
+        if operation == 'start':
+            target['led']['writer'] = {'writer_id':'frame-owner'}
+            state.update(active=True, claimed=True, writer_id='frame-owner')
+        route.fulfill(json=state if operation!='frame' else {'accepted':True})
+
+    browser.route('**/api/**', endpoint)
+    browser.goto(url+'/?mode=effect&fps=5')
+    expect(browser.locator('#mode-note')).to_contain_text('Apply full-frame settings at 25 or 50 Hz')
+    expect(browser.locator('#effect-controls')).to_have_count(0)
+    expect(browser.locator('#pulse-controls')).to_have_count(0)
+    expect(browser.locator('#comet-controls')).to_be_visible()
+    expect(browser.locator('#start')).to_be_disabled()
+    assert writes == []
+    browser.locator('#stop').click()
+    expect(browser.locator('#stop')).to_be_disabled()
+    assert writes == [('stop', {'instance_id':'first-route','expected_writer_id':'original'})]
+    state['features'] = dict(canvas=True,effect=False,pulse=False)
+    state['driver_settings']['effective'].update(mode='frame',fps=25,period_us=40000)
+    expect(browser.locator('#start')).to_be_enabled()
+    assert len(writes) == 1
+    browser.locator('#start').click()
+    expect(browser.locator('#stop')).to_be_enabled()
+    assert [body for operation, body in writes if operation == 'start'][0]['settings'] == {'brightness':128}
+
+
+def test_hidden_tab_keeps_its_writer_and_heartbeat(page):
+    browser, url = page
+    state = frame_browser_state()
+    requests = []
+
+    def endpoint(route):
+        operation = route.request.url.rsplit('/', 1)[-1]
+        owner = route.request.headers.get('x-studio-page')
+        if operation == 'start':
+            state.update(active=True, claimed=True, writer_id='w', browser_page=owner)
+            state['selected']['led']['writer'] = {'writer_id':'w'}
+        requests.append((operation, owner))
+        route.fulfill(json=state)
+
+    browser.route('**/api/**', endpoint)
+    browser.goto(url)
+    browser.locator('#start').click()
+    expect(browser.locator('#stop')).to_be_enabled()
+    requests.clear()
+    with browser.expect_request(lambda request: request.url.endswith('/api/status')
+                                and request.headers.get('x-studio-page') == state['browser_page']):
+        browser.evaluate("""() => {
+          Object.defineProperty(document, 'hidden', {configurable:true, value:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+    expect(browser.locator('#stop')).to_be_enabled()
+    assert not any(operation == 'stop' for operation, _ in requests)
+
+
+def test_distinguishes_local_http_service_and_lamp_revalidation(page):
+    browser, url = page
+    state = frame_browser_state()
+    fault = None
+    writes = []
+
+    def endpoint(route):
+        path = route.request.url.rsplit('/', 1)[-1]
+        if path == 'status' and fault == 'network':
+            route.abort()
+        elif path == 'status' and fault == 'response':
+            route.fulfill(status=503, content_type='text/html', body='Service unavailable')
+        elif path == 'status' and fault == 'typed':
+            route.fulfill(status=409, json={'error':{'code':'LED_SETTINGS_RF_NOT_READY'}})
+        else:
+            if path != 'catalog' and route.request.method == 'POST':
+                writes.append(path)
+            route.fulfill(json=state)
+
+    browser.route('**/api/**', endpoint)
+    browser.goto(url)
+    expect(browser.locator('#start')).to_be_enabled()
+    fault = 'network'
+    expect(browser.locator('#notice')).to_contain_text('Cannot reach the local LED Studio service')
+    expect(browser.locator('#start')).to_be_disabled()
+    expect(browser.locator('#comet-controls')).to_be_visible()
+    fault = 'response'
+    expect(browser.locator('#notice')).to_contain_text('local LED Studio service returned an invalid response')
+    fault = 'typed'
+    expect(browser.locator('#notice')).to_contain_text('LED_SETTINGS_RF_NOT_READY')
+    assert 'local LED Studio service' not in browser.locator('#notice').inner_text()
+    state.update(service=dict(connected=False, online=False, service_instance='test-service'),
+                 ready=False, driver_settings=None, driver_settings_state=None)
+    fault = None
+    expect(browser.locator('#mode-note')).to_have_text('LED Studio is running. Waiting for Finnox.')
+    expect(browser.locator('#notice')).to_have_text('')
+
+    state.update(service=dict(connected=True, online=True, service_instance='test-service'),
+                 ready=False, reattaching_uid=state['selected']['uid'])
+    expect(browser.locator('#mode-note')).to_have_text('Waiting for the same LED Module')
+    state['selected']['instance_id'] = 'verified-second-route'
+    state.update(ready=True, driver_settings_state='requires_validation')
+    expect(browser.locator('#mode-note')).to_have_text('Finnox is verifying the LED Module’s saved output settings.')
+    expect(browser.locator('#start')).to_be_disabled()
+    expect(browser.locator('#comet-controls')).to_be_visible()
+    state['driver_settings_state'] = 'unconfigured'
+    expect(browser.locator('#mode-note')).to_have_text('Apply output settings in EmoraOS Dev Kit Manager.')
+    state['driver_settings_state'] = 'unavailable'
+    expect(browser.locator('#mode-note')).to_have_text('Output settings are unavailable for the current connection.')
+
+    state.update(driver_settings=frame_browser_state()['driver_settings'], driver_settings_state='active')
+    state['driver_settings']['instance_id'] = 'verified-second-route'
+    expect(browser.locator('#start')).to_be_enabled()
+    expect(browser.locator('#notice')).to_have_text('LED Module reconnected. You can start output.')
+    expect(browser.locator('#comet-controls')).to_be_visible()
+    assert not writes
+
+
+@pytest.mark.parametrize('path', ['wireless', 'usb'])
+def test_wireless_route_help_clears_on_verified_recovery(page, path):
+    browser, url = page
+    state = frame_browser_state()
+    target = state['selected']
+    target['studio_output_route_blocker'] = 'receiver_unavailable'
+    target['network']['access']['current_control_path'] = 'none'
+    driver = state['driver_settings']
+    state.update(ready=False, driver_settings=None, driver_settings_state=None)
+    writes = []
+
+    def endpoint(route):
+        operation = route.request.url.rsplit('/', 1)[-1]
+        if operation not in ('catalog', 'status'):
+            writes.append(operation)
+        route.fulfill(json=state)
+
+    browser.route('**/api/**', endpoint)
+    browser.goto(url)
+    button = browser.locator('#start')
+    note = browser.locator('#mode-note')
+    assert browser.title() == "LED Studio"
+    expect(browser.locator('[data-i18n="lamp"]')).to_have_text("LED Module")
+    expect(browser.locator('[data-i18n="receiver"]')).to_have_text("2.4G Receiver")
+    expect(button).to_be_disabled()
+    expect(button).to_have_attribute('aria-describedby', 'mode-note')
+    expect(note).to_contain_text('No usable 2.4G Receiver was detected.')
+    browser.locator('#language').select_option('zh-CN')
+    expect(browser.locator('[data-i18n="lamp"]')).to_have_text("LED Module")
+    expect(browser.locator('[data-i18n="receiver"]')).to_have_text("2.4G 接收机")
+    expect(note).to_have_text(
+        'LED Module 当前为无线模式，未检测到可用的 2.4G 接收机。请在 EmoraOS Dev Kit Manager 切换为有线模式，并通过 USB 连接 LED Module。')
+    browser.locator('#language').select_option('en')
+
+    if path == 'wireless':
+        target['studio_output_route_blocker'] = 'receiver_reconnecting'
+        expect(note).to_contain_text('2.4G Receiver is reconnecting')
+        target['studio_output_route_blocker'] = 'different_network'
+        expect(note).to_contain_text('belongs to a different wireless network')
+    state['service']['online'] = False
+    expect(note).to_have_text('LED Studio is running. Waiting for Finnox.')
+    state['service']['online'] = True
+    del target['studio_output_route_blocker']
+    expect(note).to_contain_text('control connection is not ready')
+    expect(button).to_be_disabled()
+
+    target['network']['access'].update(current_control_path=path, mode='wireless' if path=='wireless' else 'wired')
+    state.update(ready=True, driver_settings_state='requires_validation')
+    expect(note).to_have_text('Finnox is verifying the LED Module’s saved output settings.')
+    expect(button).to_be_disabled()
+    state.update(driver_settings=driver, driver_settings_state='active')
+    expect(button).to_be_enabled()
+    expect(note).not_to_contain_text('receiver')
+    assert not writes

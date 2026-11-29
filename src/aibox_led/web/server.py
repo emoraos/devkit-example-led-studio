@@ -1,4 +1,4 @@
-# File version: 0.3.34
+# File version: 0.3.55
 # SPDX-License-Identifier: MIT
 """Loopback browser interface for the independent Finnox LED producer."""
 from functools import partial
@@ -7,8 +7,9 @@ import json
 from pathlib import Path
 import re
 import sysconfig
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
+from .. import FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE
 from ..connection import FinnoxError
 
 BROWSER_EXIT_CAUSES = {'click', 'hidden', 'pagehide'}
@@ -25,8 +26,7 @@ class Handler(SimpleHTTPRequestHandler):
         # High-rate receipts already go into the soak journal. Avoid waiting
         # for stderr before sending their HTTP responses.
         endpoint = self.command, self.path.partition('?')[0]
-        if code == 200 and endpoint in {('POST', '/api/frame'), ('POST', '/api/template-submit'),
-                                       ('GET', '/api/template-result')}:
+        if code == 200 and endpoint == ('POST', '/api/frame'):
             return
         super().log_request(code, size)
 
@@ -83,27 +83,8 @@ class Handler(SimpleHTTPRequestHandler):
                 self._json({'error': e.public()}, 409)
             except ValueError:
                 self.send_error(400, 'Invalid browser page')
-        elif path == '/api/template-result':
-            values = parse_qs(url.query)
-            fields = [values.get(name, []) for name in ('instance_id', 'expected_writer_id', 'command_id')]
-            if any(len(value) != 1 or len(value[0]) > 128 for value in fields):
-                self.send_error(400, 'Required template result identifiers')
-                return
-            try:
-                self._json(self.server.producer.read_template(*(value[0] for value in fields)))
-            except FinnoxError as error:
-                self._json({'error': error.public()}, 409)
-        elif path == '/api/template-admission':
-            values = parse_qs(url.query)
-            instances, writers = values.get('instance_id', []), values.get('expected_writer_id', [])
-            if len(instances) != 1 or len(writers) > 1 or any(len(value) > 128 for value in instances + writers):
-                self.send_error(400, 'Required template statistics identifiers')
-                return
-            try:
-                self._json(self.server.producer.read_periodic_template(instances[0],
-                           expected_writer_id=writers[0] if writers else None))
-            except FinnoxError as error:
-                self._json({'error': error.public()}, 409)
+        elif path in {'/api/template-result', '/api/template-admission'}:
+            self._json({'error': FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE).public()}, 409)
         elif path.startswith('/api/'):
             self.send_error(404)
         else:
@@ -132,7 +113,12 @@ class Handler(SimpleHTTPRequestHandler):
                 result = p.refresh()
             elif path == '/api/select':
                 result = p.select(body.get('device_id', ''))
+            elif path in {'/api/template-stress-start', '/api/template-stress-update', '/api/template-submit', '/api/pulse'}:
+                raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
             elif path in {'/api/start', '/api/update'}:
+                if (body.get('mode', 'frame') != 'frame'
+                        or body.keys() & {'stress_grant', 'stress_writer_id', 'template_stress'}):
+                    raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
                 settings = body.get('settings')
                 if not isinstance(settings, dict):
                     raise ValueError('settings required')
@@ -154,19 +140,8 @@ class Handler(SimpleHTTPRequestHandler):
                                 engineering_readback=engineering_readback, **scope)
             elif path == '/api/shutdown-readback':
                 result = p.read_shutdown(body.get('instance_id'))
-            elif path == '/api/template-submit':
-                settings = body.get('settings')
-                periodic = body.get('periodic', False)
-                if not isinstance(settings, dict) or type(periodic) is not bool:
-                    raise ValueError('settings required')
-                result = p.submit_template(settings, body.get('instance_id'), body.get('expected_writer_id'),
-                                           body.get('source_slot'), body.get('expires_at_unix_ms'), periodic=periodic,
-                                           scheduled_at_unix_ms=body.get('scheduled_at_unix_ms'))
             elif path == '/api/frame':
                 result = p.frame(body)
-            elif path == '/api/pulse':
-                result = p.pulse(body.get('period_ms'), body.get('depth_percent'), body.get('instance_id'),
-                                 expected_writer_id=body.get('expected_writer_id'))
             else:
                 self.send_error(404)
                 return
