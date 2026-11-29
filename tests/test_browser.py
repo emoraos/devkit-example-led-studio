@@ -1,4 +1,4 @@
-# File version: 0.3.56
+# File version: 0.3.60
 # SPDX-License-Identifier: MIT
 """Browser contract tests with synthetic devices and a local static server."""
 
@@ -318,3 +318,58 @@ def test_wireless_route_help_clears_on_verified_recovery(page, path):
     expect(button).to_be_enabled()
     expect(note).not_to_contain_text('receiver')
     assert not writes
+
+
+def test_uid_summaries_disambiguate_but_selection_and_copy_keep_full_ids(page):
+    browser, url = page
+    state = frame_browser_state()
+    first = state["selected"]
+    first.update(uid="A0B1C2D3AB00112233E339E3", name="LED Module E339E3")
+    second = dict(first, id="wireless_A0B1C2D3ca00112233e339e3", uid="a0b1c2d3ca00112233e339e3",
+                  local_alias="Lab B", instance_id="second-route")
+    third = dict(first, id="wireless_FEDCBA987654321001E339E3", uid="FEDCBA987654321001E339E3",
+                 name="LED Module FEDCBA98", instance_id="third-route")
+    receiver_uid = "654321fe7856341201e339e3"
+    first["network"] = {
+        "access": {"current_control_path": "wireless", "mode": "wireless", "mode_saved": True,
+                   "business_ready": True, "wireless_receiver": {"device_id": "host-binding", "state": "ready"}},
+        "membership": {"host_device_id": "host-binding", "host_uid": receiver_uid},
+    }
+    state["devices"] = [first, second, third]
+    selections = []
+    def endpoint(route):
+        if route.request.url.endswith("/api/select"):
+            key = route.request.post_data_json["device_id"]
+            selections.append(key)
+            current = next(d for d in state["devices"] if d["id"] == key)
+            state["selected"] = current
+            state["driver_settings"]["instance_id"] = current["instance_id"]
+        route.fulfill(json=state)
+    browser.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=url)
+    browser.route("**/api/**", endpoint)
+    browser.goto(url)
+    catalog = browser.locator("#light option")
+    expect(catalog).to_have_text(["Select an LED Module", "LED Module · A0B1C2D3AB", "Lab B · A0B1C2D3CA",
+                                  "LED Module · FEDCBA98"], timeout=2000)
+    browser.get_by_text("Diagnostics", exact=True).click()
+    expect(browser.locator("#module-uid")).to_have_text(first["uid"])
+    expect(browser.locator("#mcu-frames")).to_have_text("654321FE")
+    browser.locator("#copy-receiver-uid").click()
+    assert browser.evaluate("navigator.clipboard.readText()") == receiver_uid
+    browser.locator("#light").select_option(second["id"])
+    expect(browser.locator("#module-uid")).to_have_text(second["uid"])
+    browser.locator("#copy-module-uid").click()
+    assert browser.evaluate("navigator.clipboard.readText()") == second["uid"]
+    assert selections == [second["id"]]
+    # A newly visible peer that differs from the first by its last byte
+    # requires the full prefix, while other UIDs keep their shorter length.
+    last = dict(first, id="last-byte", uid="A0B1C2D3AB00112233E339E4", name="LED Module E339E4")
+    state["devices"].append(last)
+    expect(catalog).to_have_text(["Select an LED Module", "LED Module · A0B1C2D3AB00112233E339E3",
+                                  "Lab B · A0B1C2D3CA", "LED Module · FEDCBA98",
+                                  "LED Module · A0B1C2D3AB00112233E339E4"])
+    browser.locator("#light").select_option(first["id"])
+    expect(browser.locator("#mcu-frames")).to_have_text("654321FE")
+    first["network"]["access"]["wireless_receiver"]["device_id"] = "receiver_E339E3"
+    expect(browser.locator("#mcu-frames")).to_have_text("—")
+    expect(browser.locator("#copy-receiver-uid")).to_be_hidden()

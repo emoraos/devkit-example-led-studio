@@ -1,11 +1,11 @@
-// File version: 0.3.56
+// File version: 0.3.60
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setLanguage, t, hasText, errorText} from '../dist/i18n.js';
 import {readFileSync} from 'node:fs';
 import {Comet,sampleFrame,scaleFrame,softenColors} from '../dist/canvas.js';
-import {batteryPercent,displayLevel,displayFrame,frameDelivery,lampBadge,nativeOutputStatus,outputFaultText,ownerKey,pwmLevel,visualPreview} from '../dist/display.js';
+import {batteryPercent,displayLevel,displayFrame,frameDelivery,lampBadge,lampName,nativeOutputStatus,outputFaultText,ownerKey,pwmLevel,receiverUid,uidSummaries,visualPreview} from '../dist/display.js';
 
 setLanguage('zh-CN');
 
@@ -647,4 +647,34 @@ test('older template projections do not expose Start or revive a writer', async 
     assert.equal(producer.exitOwner.expected_writer_id, 'original');
     await assert.rejects(producer.start({brightness:128}), /LED_SETTINGS_NOT_ACTIVE/);
   }
+});
+
+
+test('UID summaries group case variants and extend only distinct collisions', () => {
+  const usb = 'A0B1C2D3AB00112233E339E3';
+  const rf = 'A0B1C2D3AB00112233E339E4';
+  const peer = 'A0B1C2D3CA00112233E339E3';
+  const other = 'FEDCBA987654321001E339E3';
+  const summarize = uidSummaries([usb, rf, peer, other, other.toLowerCase(), 'E339E3']);
+  assert.equal(summarize(usb), usb);
+  assert.equal(summarize(rf), rf);
+  assert.equal(summarize(peer), 'A0B1C2D3CA');
+  assert.equal(summarize(other.toLowerCase()), 'FEDCBA98');
+  assert.equal(summarize('E339E3'), undefined);
+});
+
+test('generated names work without a valid UID and explicit aliases are preserved', () => {
+  assert.equal(lampName({name:'LED Module E339E3'}), 'LED Module');
+  assert.equal(lampName({name:'LED Module E339E3',local_alias:'Desk'}), 'Desk');
+});
+
+test('receiver UID needs a bound identity or a full receiver id', () => {
+  const host = '654321fe7856341201e339e3';
+  const id = 'receiver_' + host.toUpperCase();
+  const parent = {network:{membership:{host_device_id:id, host_uid:host}}};
+  assert.equal(receiverUid(parent,id), host);
+  assert.equal(receiverUid({},id), host.toUpperCase());
+  assert.equal(receiverUid(parent,'receiver_E339E3'), null);
+  parent.network.membership.host_uid = '341278564523671201E339E3';
+  assert.equal(receiverUid(parent,id), null);
 });

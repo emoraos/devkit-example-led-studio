@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.59 -->
+<!-- File version: 0.3.60 -->
 
 [English](README.md)
 
@@ -10,7 +10,7 @@ LED Studio 在 64 × 64 画板上绘制图案，向 EmoraOS Dev Kit 的 LED Modu
 
 安装 Git 和 Python 3.11 或更新版本。需要运行 JavaScript 测试时，再安装 Node.js 20 或更新版本。
 
-打开当前发行版提供的 LED Studio 源码目录。构建 EmoraOS Dev Kit Manager 安装包时，使用交付清单固定的 LED Studio 源码提交。LED Studio 0.3.59 使用 EmoraOS Dev Kit Manager Python SDK 0.4 系列。
+打开当前发行版提供的 LED Studio 源码目录。构建 EmoraOS Dev Kit Manager 安装包时，使用交付清单固定的 LED Studio 源码提交。LED Studio 0.3.60 使用 EmoraOS Dev Kit Manager Python SDK 0.4 系列。
 
 ## 离线预览
 
@@ -46,6 +46,8 @@ python launch.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --require
 开始前可以在画板上编辑和预览。旧链接与已保存的输出设置均打开画板。如果页面要求应用全画面，请在 EmoraOS Dev Kit Manager 中应用并等待读回，然后点击「开始输出」。
 
 完成时点击「关灯」或关闭原控制页，释放该页的 writer。切换标签页或打开另一个 LED Studio 标签页时，控制权仍属于原页。连续八秒没有收到该页心跳时，LED Studio 会释放其 writer。浏览器限制后台计时器可能降低绘画输出速率。断线恢复后，等到设置重新确认，再点击「开始输出」。
+
+LED Module 列表显示硬件 UID 的前 8 个十六进制字符。有相同前缀时，每次延长两个字符。可在「诊断」查看并复制所选设备的完整 UID。
 
 ### 不打开网页，用 Python 控制
 

@@ -1,4 +1,4 @@
-// File version: 0.3.37
+// File version: 0.3.60
 // SPDX-License-Identifier: MIT
 import {hasText, t} from './i18n.js';
 import {luminance,RAINBOW_LUMINANCE} from './rainbow.js';
@@ -41,6 +41,45 @@ export function ownerKey(producer, supported) {
 // no route -> "Not connected"; a route younger than 3 s -> "Checking connection
 // stability". Other reasons a lamp is not ready (disabled, wrong route, missing
 // capability) stay "Lamp unavailable" and take precedence over the 3 s wait.
+export function fullUid(value) {
+  return typeof value === 'string' && /^[0-9a-f]{24}$/i.test(value) ? value : null;
+}
+
+export function uidSummaries(values) {
+  const uids = [...new Set(values.map(value => fullUid(value)?.toUpperCase()).filter(Boolean))];
+  const summaries = new Map(uids.map(uid => {
+    let length = 8;
+    while (length < uid.length && uids.some(other => other !== uid && other.startsWith(uid.slice(0, length))))
+      length += 2;
+    return [uid, uid.slice(0, length)];
+  }));
+  return value => summaries.get(fullUid(value)?.toUpperCase());
+}
+
+export function lampName(device) {
+  if (device.local_alias) return device.local_alias;
+  const uid = fullUid(device.uid)?.toUpperCase();
+  const name = device.name || '';
+  if (uid && fullUid(name)?.toUpperCase() === uid) return '';
+  // A cached Manager catalog can carry the former generated name.
+  const generated = /^(LED Module|LED 模块)(?: ([0-9a-f]{6,24}))?$/i.exec(name);
+  if (generated) {
+    const fragment = generated[2]?.toUpperCase();
+    if (!fragment || !uid || uid.startsWith(fragment) || (fragment.length === 6 && uid.endsWith(fragment)))
+      return t('lamp');
+  }
+  return name;
+}
+
+export function receiverUid(device, receiverId) {
+  if (!receiverId) return null;
+  const encoded = /^receiver_([0-9a-f]{24})$/i.exec(receiverId)?.[1];
+  const membership = device?.network?.membership;
+  const reported = membership?.host_device_id === receiverId ? fullUid(membership.host_uid) : null;
+  if (reported && encoded && reported.toUpperCase() !== encoded.toUpperCase()) return null;
+  return reported ?? encoded ?? null;
+}
+
 export function lampBadge(producer, status) {
   if (producer.reattachingUid && !producer.ready) return 'reconnectLamp';
   if (!producer.selected) return 'selectLamp';

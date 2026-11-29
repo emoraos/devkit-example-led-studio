@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.59 -->
+<!-- File version: 0.3.60 -->
 
 [简体中文](README.zh-CN.md)
 
@@ -10,7 +10,7 @@ LED Studio draws on a 64 × 64 canvas and sends 8 × 8 RGB frames to an EmoraOS 
 
 Install Git and Python 3.11 or newer. Install Node.js 20 or newer if you plan to run the JavaScript tests.
 
-Open the LED Studio source checkout supplied with your release. For a repeatable EmoraOS Dev Kit Manager bundle build, use the LED Studio commit recorded in the release handoff. LED Studio 0.3.59 uses the EmoraOS Dev Kit Manager Python SDK 0.4 series.
+Open the LED Studio source checkout supplied with your release. For a repeatable EmoraOS Dev Kit Manager bundle build, use the LED Studio commit recorded in the release handoff. LED Studio 0.3.60 uses the EmoraOS Dev Kit Manager Python SDK 0.4 series.
 
 ## Try the offline preview
 
@@ -46,6 +46,8 @@ The launcher prints a loopback URL. Click **Start output** and use **Turn off** 
 Edit and preview the canvas before starting. The page waits for EmoraOS Dev Kit Manager to confirm the selected LED Module’s full-frame settings. Old links and saved output settings open the canvas. When the page asks for full-frame settings, apply them in EmoraOS Dev Kit Manager and then click **Start output**.
 
 Click **Turn off** or close the controlling tab to release its writer. Switching tabs or opening another LED Studio tab leaves the writer with the original page. LED Studio releases its writer after eight seconds without a page heartbeat. Background timer throttling can reduce the rate of live drawing. After reconnecting, check the confirmed settings and click **Start output** again.
+
+LED Module choices show the first eight hexadecimal characters of the hardware UID and add two at a time when visible choices collide. Diagnostics shows the full selected UID and provides a copy action.
 
 ### Python without a browser
 

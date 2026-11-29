@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- File version: 0.3.55 -->
+<!-- File version: 0.3.60 -->
 <!-- SPDX-License-Identifier: MIT -->
 <html lang="en">
 <head>
@@ -78,6 +78,8 @@
         <details>
           <summary data-i18n="diagnostics"></summary>
           <dl class="metrics">
+            <div><dt data-i18n="hardwareUid"></dt><dd><code id="module-uid">—</code>
+              <button id="copy-module-uid" type="button" data-i18n="copyUid" hidden></button></dd></div>
             <div><dt data-i18n="sendPeriod"></dt><dd id="driver-period">—</dd></div>
             <div id="reservation-row" hidden><dt data-i18n="reservation"></dt><dd id="driver-reservation"></dd></div>
             <div><dt data-i18n="settingRevision"></dt><dd id="driver-revision">—</dd></div>
@@ -95,7 +97,9 @@
               </dl></dd>
             </div>
             <div><dt data-i18n="pending"></dt><dd id="buffer">—</dd></div>
-            <div><dt data-i18n="receiver"></dt><dd id="mcu-frames">—</dd></div>
+            <div><dt data-i18n="receiver"></dt><dd><span id="mcu-frames">—</span>
+              <button id="copy-receiver-uid" type="button" data-i18n="copyUid"
+                data-i18n-aria="copyReceiverUid" hidden></button></dd></div>
             <div><dt data-i18n="brightnessState"></dt><dd id="mcu-outputs">—</dd></div>
           </dl>
         </details>

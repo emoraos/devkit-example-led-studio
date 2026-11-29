@@ -1,8 +1,9 @@
-// File version: 0.3.55
+// File version: 0.3.60
 // SPDX-License-Identifier: MIT
 import {errorMessage, outputRouteStatus, Producer, settingsNotice} from './producer.js';
 import {Comet, sampleFrame, scaleFrame, softenColors} from './canvas.js';
-import {batteryPercent, frameDelivery, lampBadge, nativeOutputStatus, outputFaultText, ownerKey, visualPreview} from './display.js';
+import {batteryPercent, frameDelivery, fullUid, lampBadge, lampName, nativeOutputStatus,
+  outputFaultText, ownerKey, receiverUid, uidSummaries, visualPreview} from './display.js';
 import {language, setLanguage, t} from './i18n.js';
 
 const $ = id => document.getElementById(id);
@@ -32,6 +33,24 @@ function translatePage(value) {
   renderStatus();
 }
 const show = value => value == null ? '—' : value.toLocaleString(language());
+function renderUid(labelId, buttonId, uid, label=uid) {
+  setText(labelId, label ?? '—');
+  $(labelId).title=uid ?? '';
+  $(buttonId).dataset.uid=uid ?? '';
+  $(buttonId).hidden=!uid;
+}
+for (const id of ['copy-module-uid','copy-receiver-uid']) {
+  $(id).addEventListener('click', async () => {
+    const uid=$(id).dataset.uid;
+    if (!uid) return;
+    try {
+      await navigator.clipboard.writeText(uid);
+      notify('uidCopied');
+    } catch {
+      notify('uidCopyFailed');
+    }
+  });
+}
 function renderStatus() {
   const p=producer, s=p.status, mode=p.mode, supported=p.supports(mode);
   const driver=p.driverSettings, output=driver?.effective, led=s.led?.template ?? s.led;
@@ -64,7 +83,12 @@ function renderStatus() {
   $('output-proofs').textContent=delivery.output;
   $('buffer').textContent=p.capabilities.canvas ? show(led?.pending_frames)+' / 1' : '—';
   const {notice:routeNotice, receiverId} = outputRouteStatus(p.selected);
-  $('mcu-frames').textContent=(p.connected && p.online && receiverId) || '—';
+  const catalog=p.devices ?? [];
+  const connectedReceiver=p.connected && p.online ? receiverUid(p.selected,receiverId) : null;
+  const receiverSummary=uidSummaries([connectedReceiver,
+    ...catalog.map(d=>receiverUid(d,outputRouteStatus(d).receiverId))]);
+  renderUid('mcu-frames','copy-receiver-uid',connectedReceiver,receiverSummary(connectedReceiver));
+  renderUid('module-uid','copy-module-uid',fullUid(p.selected?.uid));
   const brightness = led?.mode === 'frame' ? p.settings?.brightness : null;
   $('mcu-outputs').textContent=brightness == null ? '—' : show(brightness)+' / 255';
 
@@ -102,12 +126,15 @@ function renderStatus() {
     p.ready && driver && !supported ? 'capabilityError' :
     !driver && p.ready ? settingsNotice(p.driverSettingsState) : null;
   setText('mode-note', modeNotice ? t(modeNotice) : '');
-  const signature=JSON.stringify([language(),p.devices?.map(d=>[d.id,d.name,d.uid,d.fixture])]);
+  const signature=JSON.stringify([language(),catalog.map(d=>[d.id,d.name,d.local_alias,d.uid,d.fixture])]);
   if($('light').dataset.catalog!==signature) {
     $('light').replaceChildren(new Option(t('selectLamp'),''));
-    for(const d of p.devices || []) {
-      const label = [d.name && d.name!==d.uid ? d.name : '',d.uid,d.fixture ? t('fixture') : ''].filter(Boolean);
-      $('light').add(new Option(label.join(' · '),d.id));
+    const summary=uidSummaries(catalog.map(d=>d.uid));
+    for(const d of catalog) {
+      const label = [lampName(d),summary(d.uid),d.fixture ? t('fixture') : ''].filter(Boolean);
+      const option = new Option(label.join(' · ') || t('lamp'),d.id);
+      option.title=fullUid(d.uid) ?? '';
+      $('light').add(option);
     }
     $('light').dataset.catalog=signature;
   }

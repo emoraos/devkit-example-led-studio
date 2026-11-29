@@ -1,4 +1,4 @@
-// File version: 0.3.58
+// File version: 0.3.60
 // SPDX-License-Identifier: MIT
 const messages = {
   language: ['Language', '语言'],
@@ -41,6 +41,11 @@ const messages = {
   outputProofs: ['Electrical outputs verified', '已确认电气输出'],
   pending: ['Pending / limit', '待发 / 上限'],
   receiver: ['2.4G Receiver', '2.4G 接收机'],
+  hardwareUid: ['Full hardware UID', '完整硬件 UID'],
+  copyUid: ['Copy UID', '复制 UID'],
+  copyReceiverUid: ['Copy receiver UID', '复制接收机 UID'],
+  uidCopied: ['Full UID copied.', '已复制完整 UID。'],
+  uidCopyFailed: ['Could not copy the UID.', '无法复制 UID。'],
   brightnessState: ['Output brightness', '输出亮度'],
   canvasAria: ['64 × 64 drawing canvas', '64 × 64 画板'],
   drawTitle: ['Comet canvas · 64 × 64', '彗星画板 · 64 × 64'],
