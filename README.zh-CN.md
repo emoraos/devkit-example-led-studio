@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.60 -->
+<!-- File version: 0.3.68 -->
 
 [English](README.md)
 
@@ -10,7 +10,7 @@ LED Studio 在 64 × 64 画板上绘制图案，向 EmoraOS Dev Kit 的 LED Modu
 
 安装 Git 和 Python 3.11 或更新版本。需要运行 JavaScript 测试时，再安装 Node.js 20 或更新版本。
 
-打开当前发行版提供的 LED Studio 源码目录。构建 EmoraOS Dev Kit Manager 安装包时，使用交付清单固定的 LED Studio 源码提交。LED Studio 0.3.60 使用 EmoraOS Dev Kit Manager Python SDK 0.4 系列。
+打开当前发行版提供的 LED Studio 源码目录。构建 EmoraOS Dev Kit Manager 安装包时，使用交付清单固定的 LED Studio 源码提交。LED Studio 0.3.66 采用已冻结的第 3 版坐标表，使用配套的 EmoraOS Dev Kit Manager Python SDK 0.4.3。
 
 ## 离线预览
 
@@ -24,7 +24,7 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory web/dist
 
 在 EmoraOS Dev Kit Manager 中选择 LED Module，确认 USB 或无线控制路径就绪，然后应用 **25 或 50 Hz 全画面**。导出 **operator** 应用访问 JSON，将 `FINNOX_APP_ACCESS` 设为该文件路径，将 `FINNOX_LED_UID` 设为 LED Module 的完整 24 位十六进制 UID。将访问文件放在源码目录之外。
 
-从开发者包取得带版本号的 EmoraOS Dev Kit Manager Python SDK wheel（`emoraos_manager-*.whl`），将 `EMORAOS_MANAGER_SDK_WHEEL` 设为完整路径。Python 分发名为 `emoraos-manager`，导入名为 `emoraos_manager`。
+将 `EMORAOS_MANAGER_SDK_WHEEL` 设为配套 `emoraos_manager-0.4.3-py3-none-any.whl` 的完整路径。Python 分发名为 `emoraos-manager`，导入名为 `emoraos_manager`。
 
 ```sh
 python3 -m venv .venv
@@ -45,9 +45,13 @@ python launch.py --access "$FINNOX_APP_ACCESS" --uid "$FINNOX_LED_UID" --require
 
 开始前可以在画板上编辑和预览。旧链接与已保存的输出设置均打开画板。如果页面要求应用全画面，请在 EmoraOS Dev Kit Manager 中应用并等待读回，然后点击「开始输出」。
 
-完成时点击「关灯」或关闭原控制页，释放该页的 writer。切换标签页或打开另一个 LED Studio 标签页时，控制权仍属于原页。连续八秒没有收到该页心跳时，LED Studio 会释放其 writer。浏览器限制后台计时器可能降低绘画输出速率。断线恢复后，等到设置重新确认，再点击「开始输出」。
+完成时点击「关灯」或关闭原控制页，释放该页的 writer。切换标签页或打开另一个 LED Studio 标签页时，控制权仍属于原页。连续八秒没有收到该页心跳时，LED Studio 会释放其 writer。浏览器限制后台计时器可能降低绘画输出速率。输出会等待画板完成新的绘制，并使用该帧原始生成时间。如果无线短时失联且原页仍在播放，EmoraOS Dev Kit Manager 确认原绑定、旧输出已停止和新设置已生效后，原页可恢复输出。等待期间点击「关灯」可取消。Manager 分别限制恢复连接、安全和设置核验以及重新开播的时间。若无法自动恢复，等到设置重新确认，再点击「开始输出」。
 
 LED Module 列表显示硬件 UID 的前 8 个十六进制字符。有相同前缀时，每次延长两个字符。可在「诊断」查看并复制所选设备的完整 UID。
+
+正对 LED Module 发光面，USB-C 和按键所在边朝下。画板和矩阵拾取使用 SDK 的同一灯面布局，轴向见画板提示，两轴均为 1–8。
+
+在这个朝向下，(2,3) 是第 11 颗灯。本机电量环从 (5,8) 开始，为第 40 颗灯。(8,5) 是第 61 颗灯。
 
 ### 不打开网页，用 Python 控制
 
@@ -55,7 +59,12 @@ LED Module 列表显示硬件 UID 的前 8 个十六进制字符。有相同前�
 
 ```sh
 python examples/sdk_frame.py "$FINNOX_APP_ACCESS" "$FINNOX_LED_UID"
+python examples/sdk_frame.py "$FINNOX_APP_ACCESS" "$FINNOX_LED_UID" --point 2 3
 ```
+
+单点示例用配套 SDK 的 `pixel_frame()` 将用户坐标打包成 192 字节 RGB888，再直接传给 `control.frame()`。
+
+长期运行的 Python 界面可参考[可取消的播放示例](examples/sdk_frame_recovery.py)。在一个工作线程里运行 `play()`，用户按停止或关闭窗口时设置其停止事件。续租失败后，示例在原 STOP 确认且只读回查显示原控制范围空闲时，最多在同进程开启一次新流。关断待确认时，查看日志中的原操作编号。
 
 viewer 文件用于发现和只读应用。SDK 入队计数表示 MQTT 提交，实际显示通过 LED Module 核对。SDK wheel 请用套件交付方提供的配套版本。 [开发者安装指南](https://developers.finnox.cn/docs/emoraos/install)
 
@@ -143,3 +152,9 @@ Finnox 的摘要未包含所选 LED Module 的控制能力时，LED Studio 保�
 LED Studio 根据 Finnox 的当前设备状态显示所选 LED Module 使用的 2.4G 接收机和控制路径。2.4G 接收机就绪后，LED Module 的控制路径和输出设置仍可能在核验中。
 
 [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [Google 发布准备指南](https://opensource.google/documentation/reference/releasing/preparing) · [Google Python 风格指南](https://google.github.io/styleguide/pyguide.html)
+
+### 返回覆盖与 USB 重连
+
+无线私链真正中断时，灯板关闭矩阵。连续失联满 10 秒后，支持该策略的固件才显示白色呼吸环。计时从灯板判定失联开始。页面仍可预览，本地白圈、供电与保护状态均由灯板决定。USB 重新枚举单独处理。
+
+保持原页面打开并处于播放状态。返回后，Manager 核对同一盏灯和启动代、当前路径、旧输出独立关断、温控许可、控制权和本次设置。无线还核对接收机、成员槽、绑定代和新预约；USB 核对同一台灯的新 USB 连接。取得新控制权后，Studio 才发送新流中新生成的画面。关灯、关页、换目标或其它控制者接手后需重新点「开始输出」。设备重启后应等待当前状态与设置核实，再手动开始。

@@ -1,13 +1,32 @@
-// File version: 0.3.60
+// File version: 0.3.68
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setLanguage, t, hasText, errorText} from '../dist/i18n.js';
 import {readFileSync} from 'node:fs';
 import {Comet,sampleFrame,scaleFrame,softenColors} from '../dist/canvas.js';
+import {toWireFrame,viewportIndex} from '../dist/matrix-coordinates.js';
+import {viewportLayout} from '../dist/matrix-layout.js';
 import {batteryPercent,displayLevel,displayFrame,frameDelivery,lampBadge,lampName,nativeOutputStatus,outputFaultText,ownerKey,pwmLevel,receiverUid,uidSummaries,visualPreview} from '../dist/display.js';
 
 setLanguage('zh-CN');
+
+test('canvas keeps viewport order and moves each RGB triplet to its calibrated wire slot once', () => {
+  const viewport = Uint8Array.from({length:192}, (_, index) => index + 1);
+  const copy = viewport.slice();
+  const wire = toWireFrame(viewport, viewportLayout);
+  assert.deepEqual(viewport, copy);
+  assert.equal(new Set(viewportLayout.map(pixel => pixel.rgbIndex)).size, 64);
+  assert.equal(new Set(viewportLayout.map(pixel => `${pixel.x},${pixel.y}`)).size, 64);
+  for (let row = 0; row < 8; row++) {
+    for (let column = 0; column < 8; column++) {
+      const at = viewportIndex(column + .5, row + .5);
+      const {x, y, rgbIndex} = viewportLayout[at];
+      assert.ok(Number.isInteger(x) && x>=1 && x<=8 && Number.isInteger(y) && y>=1 && y<=8);
+      assert.deepEqual(wire.slice(3*rgbIndex, 3*rgbIndex+3), viewport.slice(at*3, at*3+3));
+    }
+  }
+});
 
 test('battery shows a fresh percentage and never substitutes voltage',()=>{
   const sample={valid:true,percent:86,estimated:true,observed_at_unix_ms:'10000',max_age_ms:15000,voltage_mv:4163};
@@ -405,10 +424,10 @@ test('runtime start rejections keep their meaning instead of asking to re-apply 
     assert.equal(t('rfPlanExpired'), '无线预约已超时，未应用新设置。请确认 LED Module 在线后重试。');
     assert.equal(errorText({code:'LED_SETTINGS_PLAN_TIMEOUT'}), t('resultRef', t('rfTimeout'), 'LED_SETTINGS_PLAN_TIMEOUT'));
     assert.equal(errorText({code:'LED_CONNECTION_LOST'}), t('resultRef', t('studio.lampDisconnected'), 'LED_CONNECTION_LOST'));
-    assert.equal(t('studio.lampDisconnected'), 'LED Module 连接已中断，输出已停止。重新连接后请重新开始输出。');
+    assert.equal(t('studio.lampDisconnected'), 'LED Module 连接已中断，画面发送已停止。请确认上一会话已关断后再开始输出。');
     setLanguage('en');
     assert.equal(t('rfPlanExpired'), 'The wireless reservation timed out before the settings took effect. Check that the LED Module is online, then try again.');
-    assert.equal(t('studio.lampDisconnected'), 'The LED Module disconnected and output stopped. Start output again after the LED Module reconnects.');
+    assert.equal(t('studio.lampDisconnected'), 'The LED Module disconnected and this page stopped sending. Confirm the previous output has stopped before starting again.');
     setLanguage('zh-CN');
     for (const code of ['LED_SETTINGS_ROUTE_UNAVAILABLE', 'LED_SETTINGS_RF_NOT_READY'])
       assert.equal(errorText({code}), t('resultRef', t('routePending'), code));
@@ -629,8 +648,16 @@ test('SDK 0.3 connection and lease end codes have their own guidance', () => {
   setLanguage('zh-CN');
   for (const code of ['CONNECTION_LOST', 'SERVICE_OFFLINE'])
     assert.equal(errorText({code}), t('resultRef', t('retryDiscovery'), code));
-  for (const code of ['LEASE_EXPIRED', 'RENEW_FAILED', 'INSTANCE_CHANGED'])
-    assert.equal(errorText({code}), t('resultRef', t('writerError'), code));
+  assert.equal(errorText({code:'INSTANCE_CHANGED'}), t('resultRef', t('writerError'), 'INSTANCE_CHANGED'));
+  for (const code of ['LEASE_EXPIRED', 'RENEW_FAILED']) {
+    assert.equal(errorText({code}), t('resultRef', t('renewalEnded'), code));
+    assert.equal(errorText({code, cause_code:'STALE_WRITER'}), t('resultRef', t('writerRetired'), code));
+    assert.equal(errorText({code, cause_code:'RESULT_TOO_LARGE'}), t('resultRef', t('renewalResultTooLarge'), code));
+  }
+  assert.equal(errorText({code:'STALE_WRITER'}), t('resultRef', t('writerRetired'), 'STALE_WRITER'));
+  assert.equal(errorText({code:'RESULT_TOO_LARGE'}), t('resultRef', t('resultTooLarge'), 'RESULT_TOO_LARGE'));
+  assert.equal(errorText({code:'LED_STOP_UNCONFIRMED'}), t('resultRef', t('stopReceiptPending'), 'LED_STOP_UNCONFIRMED'));
+  assert.equal(errorText({code:'RENEW_CONFIRMATION_TIMEOUT'}), t('resultRef', t('renewalUnconfirmed'), 'RENEW_CONFIRMATION_TIMEOUT'));
 });
 
 
@@ -677,4 +704,35 @@ test('receiver UID needs a bound identity or a full receiver id', () => {
   assert.equal(receiverUid(parent,'receiver_E339E3'), null);
   parent.network.membership.host_uid = '341278564523671201E339E3';
   assert.equal(receiverUid(parent,id), null);
+});
+
+test('retired HTTP frame cannot block or unlock a later stream, other lamp stays independent', async () => {
+  const inflight = [];
+  function page(name) {
+    const p = new Producer(name, {previewOnly:true});
+    p.api = (_path, body) => new Promise(resolve => inflight.push({resolve, body}));
+    const attach = (instance, stream) => {
+      const state = frameSession({active:true, claimed:true, browser_page:name, writer_id:name + stream,
+        led:{writer:{writer_id:name + stream}, stream_id:stream}});
+      state.selected.instance_id = instance;
+      state.selected.led = state.led;
+      state.driver_settings.instance_id = instance;
+      p.adopt(state);
+    };
+    return {p, attach};
+  }
+  const a = page('a'), b = page('b'), rgb = new Uint8Array(192);
+  a.attach('a1', 'old'); b.attach('b1', 'other');
+  assert.equal(a.p.frame(rgb),true);
+  assert.equal(b.p.frame(rgb),true);
+  a.attach('a2', 'new'); rgb[0]=40;
+  assert.equal(a.p.frame(rgb),true);
+  assert.deepEqual(inflight.map(call=>[call.body.instance_id,call.body.stream_id,call.body.rgb[0]]),
+    [['a1','old',0],['b1','other',0],['a2','new',40]]);
+  inflight[0].resolve({}); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(a.p.frame(rgb),false);
+  assert.equal(b.p.frame(rgb),false);
+  inflight[2].resolve({}); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(a.p.frame(rgb),true);
+  assert.equal(b.p.frame(rgb),false);
 });

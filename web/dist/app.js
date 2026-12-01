@@ -1,7 +1,9 @@
-// File version: 0.3.60
+// File version: 0.3.66-rc.3
 // SPDX-License-Identifier: MIT
 import {errorMessage, outputRouteStatus, Producer, settingsNotice} from './producer.js';
 import {Comet, sampleFrame, scaleFrame, softenColors} from './canvas.js';
+import {pointerPosition, toWireFrame, viewportIndex} from './matrix-coordinates.js';
+import {viewportAxes, viewportLayout} from './matrix-layout.js';
 import {batteryPercent, frameDelivery, fullUid, lampBadge, lampName, nativeOutputStatus,
   outputFaultText, ownerKey, receiverUid, uidSummaries, visualPreview} from './display.js';
 import {language, setLanguage, t} from './i18n.js';
@@ -14,7 +16,8 @@ const source=document.createElement('canvas'); source.width=source.height=64;
 const sourceCtx=source.getContext('2d'), image=new ImageData(64,64);
 let configTimer, sendTimer, lastTick=performance.now(), elapsed=0, latest=new Uint8Array(192);
 let preview=new Uint8Array(192), selectedPixel=null, notice=previewOnly ? null : 'waitFinnox';
-let senderPeriod=null;
+const frameLifetimeMs=200;
+let senderPeriod=null, senderStream=null, latestPaint=null;
 let editGeneration=0;
 const settings = () => ({brightness:+$('brightness').value});
 // Live regions are rewritten on every 250 ms render. Replace their text only
@@ -92,7 +95,7 @@ function renderStatus() {
   const brightness = led?.mode === 'frame' ? p.settings?.brightness : null;
   $('mcu-outputs').textContent=brightness == null ? '—' : show(brightness)+' / 255';
 
-  scheduleSender(p.active && mode==='canvas' && supported ? output.period_us : null);
+  scheduleSender(p.active && mode==='canvas' && supported ? output.period_us : null, s.led?.stream_id);
   const nativeStatus=s.fixture===false && p.ready && (p.starting || p.active) ?
     nativeOutputStatus(led,Boolean(p.starting)) : null;
   const applied=p.lastCommand?.status==='APPLIED' && p.lastCommand?.device_applied===true;
@@ -113,10 +116,11 @@ function renderStatus() {
 
   $('start').disabled=!p.ready || p.active ||
     Boolean(p.starting || p.stopInFlight || p.exitInFlight) || !supported || p.otherOwner;
-  $('stop').disabled=!p.connected || !p.online || !p.pageOwnsWriter || p.stopInFlight ||
-    !(p.exitOwner || (p.ready && (p.active || p.claimed)));
+  $('stop').disabled=Boolean(p.stopInFlight) || (!p.canCancelResume &&
+    (!p.connected || !p.online || !p.pageOwnsWriter || !(p.exitOwner || (p.ready && (p.active || p.claimed)))));
   const waitingForRoute = p.connected && p.online && !p.ready;
   const modeNotice = p.service && !p.statusPollFailed && (!p.connected || !p.online) ? 'finnoxUnavailable' :
+    p.canCancelResume ? 'resumePending' :
     p.online && p.connected && p.adapterDetailsPending ? 'adapterDetailsPending' :
     waitingForRoute && routeNotice ? routeNotice :
     waitingForRoute && p.reattachingUid ? 'reconnectLamp' :
@@ -141,15 +145,23 @@ function renderStatus() {
   $('light').value=p.selected?.id || '';
   $('light').disabled=p.active;
   $('canvas-title').textContent=t('drawTitle');
-  $('canvas-caption').textContent=t('drawCaption');
+  $('canvas-caption').textContent=t('drawCaption', t(`axis.${viewportAxes.x}`), t(`axis.${viewportAxes.y}`));
   $('preview-note').textContent=t(p.active && p.settings?.brightness===0 ? 'zeroBrightness' : 'fixedPreview');
   renderNotice();
 }
-function scheduleSender(periodUs) {
-  if (periodUs===senderPeriod) return;
+function scheduleSender(periodUs, stream) {
+  if (periodUs===senderPeriod && stream===senderStream) return;
   senderPeriod=periodUs;
+  senderStream=stream;
   clearInterval(sendTimer);
-  if (periodUs!==null) sendTimer=setInterval(()=>producer.frame(latest),periodUs/1000);
+  if (periodUs===null || !stream) return;
+  // A new stream waits for the first complete render in its own window.
+  let submitted=latestPaint;
+  sendTimer=setInterval(()=>{
+    const paint=latestPaint;
+    if (!paint || paint===submitted || performance.now()-paint.monotonicMs>=frameLifetimeMs) return;
+    if (producer.frame(toWireFrame(paint.rgb,viewportLayout),paint.createdAt)) submitted=paint;
+  },periodUs/1000);
 }
 function cancelEdit() {
   clearTimeout(configTimer);
@@ -198,12 +210,23 @@ $('stop').addEventListener('click',async()=>{
   } catch(error) {notify(error);}
 });
 $('clear').addEventListener('click',()=>comet.clear());
-canvas.addEventListener('pointermove',event=>{
-  const rect=canvas.getBoundingClientRect(),x=(event.clientX-rect.left)/rect.width*64,y=(event.clientY-rect.top)/rect.height*64;
-  comet.move(x,y); $('coordinates').textContent=`X ${Math.min(63,Math.floor(x)).toString().padStart(2,'0')}   Y ${Math.min(63,Math.floor(y)).toString().padStart(2,'0')}`;
+function drawPointer(event) {
+  const [column,row]=pointerPosition(canvas,event,64);
+  comet.move(column,row);
+  const {x,y}=viewportLayout[viewportIndex(column/8,row/8)];
+  setText('coordinates',`X ${x} · Y ${y}`);
+}
+function leaveCanvas() {
+  comet.leave();
+  setText('coordinates','X — · Y —');
+}
+canvas.addEventListener('pointermove',drawPointer);
+canvas.addEventListener('pointerdown',event=>{
+  if(event.pointerType!=='mouse') canvas.setPointerCapture(event.pointerId);
+  drawPointer(event);
 });
-canvas.addEventListener('pointerdown',event=>{if(event.pointerType!=='mouse')canvas.setPointerCapture(event.pointerId);});
-canvas.addEventListener('pointerleave',()=>{comet.leave();$('coordinates').textContent='X —   Y —';});
+canvas.addEventListener('pointerleave',leaveCanvas);
+canvas.addEventListener('pointercancel',leaveCanvas);
 window.addEventListener('pagehide',event=>{
   const exit = event.persisted ? producer.exit('pagehide') : producer.disconnect();
   void exit.catch(()=>{});
@@ -213,12 +236,13 @@ window.addEventListener('pageshow',event=>{
 });
 producer.addEventListener('change',renderStatus);
 producer.addEventListener('note',event=>notify(event.detail));
-matrix.addEventListener('pointermove',event=>{
-  const rect=matrix.getBoundingClientRect();
-  selectedPixel=[Math.min(7,Math.max(0,Math.floor((event.clientX-rect.left)/rect.width*8))),
-    Math.min(7,Math.max(0,Math.floor((event.clientY-rect.top)/rect.height*8)))];
-});
+function pickMatrixPixel(event) {
+  selectedPixel=viewportIndex(...pointerPosition(matrix,event,8));
+}
+matrix.addEventListener('pointermove',pickMatrixPixel);
+matrix.addEventListener('pointerdown',pickMatrixPixel);
 matrix.addEventListener('pointerleave',()=>{selectedPixel=null;});
+matrix.addEventListener('pointercancel',()=>{selectedPixel=null;});
 function drawMatrix(rgb) {
   preview=rgb.slice(); const encoded=visualPreview(rgb);
   mx.clearRect(0,0,256,256);
@@ -228,17 +252,20 @@ function drawMatrix(rgb) {
     mx.fillStyle=`rgb(${c.join(',')})`;mx.strokeStyle='#31455e';
     mx.beginPath();mx.roundRect(px+1,py+1,24,24,4);mx.fill();mx.stroke();
   }
-  if(selectedPixel) {
-    const [x,y]=selectedPixel,at=(y*8+x)*3;
-    $('pixel-level').textContent=`[${x},${y}] R ${latest[at]} · G ${latest[at+1]} · B ${latest[at+2]} / 255`;
-  } else $('pixel-level').textContent=t('inspectPixel');
+  if(selectedPixel!==null) {
+    const {x,y}=viewportLayout[selectedPixel],at=selectedPixel*3;
+    setText('pixel-level',`(${x},${y}) · R ${latest[at]} · G ${latest[at+1]} · B ${latest[at+2]} / 255`);
+  } else setText('pixel-level',t('inspectPixel'));
 }
 function draw(now) {
   const dt=Math.max(0,(now-lastTick)/1000);lastTick=now;elapsed+=dt;comet.advance(dt);
   if($('orbit').checked)comet.move(31.5+24*Math.cos(elapsed*1.4),31.5+21*Math.sin(elapsed*1.9));
   const rgb=comet.image();
   const sourceFrame=softenColors(sampleFrame(rgb,255));
-  latest=scaleFrame(sourceFrame,settings().brightness);
+  const current=settings();
+  latest=scaleFrame(sourceFrame,current.brightness);
+  latestPaint={rgb:latest,monotonicMs:performance.now(),createdAt:Date.now()};
+  producer.resumeFromFreshFrame(current);
   const shown=visualPreview(rgb);
   for(let y=0;y<64;y++)for(let x=0;x<64;x++) {
     const from=(y*64+x)*3,at=(y*64+x)*4;

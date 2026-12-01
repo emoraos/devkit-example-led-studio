@@ -1,10 +1,11 @@
-# File version: 0.3.56
+# File version: 0.3.68
 # SPDX-License-Identifier: MIT
 """Control LED Module frames and output ownership through Finnox."""
 from __future__ import annotations
 
 import copy
 from contextlib import ExitStack
+from dataclasses import dataclass
 import json
 import sys
 import threading
@@ -21,9 +22,56 @@ SETTINGS_READ_MAX_AGE = 3
 STATUS_READ_SECONDS = 3
 STATUS_RETRY_MIN_DELAY = .04
 BROWSER_TIMEOUT_SECONDS = 8
+WIRELESS_RESUME_SECONDS = 15
+RECOVERY_PHASES = {
+    'waiting_for_route': ('pending_safety', WIRELESS_RESUME_SECONDS),
+    'revalidating': ('pending_settings', 8),
+    'ready_window': ('ready', 3),
+}
+WIRELESS_RESUME_LIMIT = sum(seconds for _, seconds in RECOVERY_PHASES.values())
+
+
+@dataclass
+class BrowserPlayback:
+    page: str
+    service: str
+    instance: str
+    writer: str
+    token: str
+    binding: tuple[str, ...]
+    fps: int
+    seen: float
+    armed: bool = False
+    until: float | None = None
+    stream: str | None = None
+    limit: float | None = None
+    initial_expiry_ms: int = 0
+    recovery_id: str | None = None
+    recovery_phase: str | None = None
+    recovery_instance: str | None = None
+    recovery_expiry_ms: int = 0
+    play_seen: float | None = None
+
+    transport: str = 'wireless'
+
+    @property
+    def loss_cause(self):
+        return 'usb_disconnected' if self.transport == 'usb' else 'rf_link_lost'
+
+    def continuous_play(self, now):
+        return self.play_seen is not None and 0 <= now - self.play_seen < BROWSER_TIMEOUT_SECONDS
 RETIRED_ROUTE_ERRORS = {'LED_ROUTE_CHANGED', 'LED_ROUTE_UNAVAILABLE', 'STALE_DEVICE',
                         'REAL_DEVICE_UNAVAILABLE', 'LED_LIVE_ADAPTER_UNAVAILABLE', 'CAPABILITY_UNAVAILABLE'}
 REDISCOVER_ERRORS = RETIRED_ROUTE_ERRORS | {'DEVICE_NOT_FOUND', 'DEVICE_UNAVAILABLE', 'AMBIGUOUS_UID'}
+
+
+def playback_binding(device, transport):
+    if transport == 'usb':
+        boot = unsigned((device.get('driver_identity') or {}).get('boot'))
+        if device.get('uid') and boot:
+            return (str(device['uid']), 'usb', str(boot))
+        return None
+    return wireless_binding((device.get('network') or {}).get('wireless_route') or {})
 
 
 def device_identity(device):
@@ -62,6 +110,11 @@ def frame_available(device):
     return (profile.get('id') == 'finnox.led/1' and profile.get('available') is True
             and (fixture or profile.get('live_adapter') is True) and 'led.control' in available_operations(device)
             and 'frame' in modes and profile.get('frame_available', fixture) is True)
+
+
+def playback_recovery(network):
+    evidence = network.get('playback_recovery')
+    return evidence if isinstance(evidence, dict) else {}
 
 
 def browser_device(device):
@@ -196,6 +249,7 @@ class FinnoxProducer:
         self.control_stack = None
         self.browser_page = None
         self.browser_seen = None
+        self.browser_playback = None
         self.browser_exit = None
         self.frame_sequence = -1
         self.sent = self.skipped = 0
@@ -219,6 +273,9 @@ class FinnoxProducer:
 
     def _check_epoch(self):
         service = self.client.summary()
+        if (not service["connected"] or not service["online"]
+                or (service["generation"], service["service_instance"]) != (self.generation, self.service_instance)):
+            self.browser_playback = None
         if (service["generation"], service["service_instance"]) != (self.generation, self.service_instance):
             self.active = False
             self.device = None
@@ -248,7 +305,7 @@ class FinnoxProducer:
 
     @staticmethod
     def _connection_lost():
-        return {'code': 'LED_CONNECTION_LOST', 'message': 'LED Module 连接已中断，输出已停止。重新连接后请重新开始输出。'}
+        return {'code': 'LED_CONNECTION_LOST', 'message': 'LED Module 连接已中断，画面发送已停止。请确认上一会话已关断后再开始输出。'}
 
     def refresh(self):
         with self.lock:
@@ -309,6 +366,7 @@ class FinnoxProducer:
                 self.route_shutdown = None
                 self.control_started_ms = 0
             self.selection += 1
+            self.browser_playback = None
             self._drop_control()
             self.selected_identity = device_identity(target)
             self.reattaching = False
@@ -418,6 +476,7 @@ class FinnoxProducer:
             self.active = False
             self._drop_control()
             self.last_error = self._dropped_writer_reason()
+        self._accept_playback_phase(observed)
 
     def _dropped_writer_reason(self):
         # A read showed the lamp without a connection, or other driver settings.
@@ -526,6 +585,15 @@ class FinnoxProducer:
 
     def _drop_control(self, *, released=False):
         stack, self.control_stack = self.control_stack, None
+        playback = self.browser_playback
+        if playback and playback.writer == self.writer_id:
+            if playback.armed:
+                now = time.monotonic()
+                playback.until = now + WIRELESS_RESUME_SECONDS
+                playback.limit = now + WIRELESS_RESUME_LIMIT
+                playback.initial_expiry_ms = time.time_ns() // 1_000_000 + WIRELESS_RESUME_SECONDS * 1000
+            else:
+                self.browser_playback = None
         self.browser_page = self.browser_seen = None
         self.control = None
         self.control_settings = None
@@ -537,7 +605,7 @@ class FinnoxProducer:
                 invoke(stack.close)
 
     def _passive_reply_fault(self, error):
-        code = ((error.result or {}).get('error') or {}).get('code', error.code)
+        code = ((error.result or {}).get('error') or {}).get('code') or error.cause_code or error.code
         return ((self.device or {}).get('fixture') is False
                 and code in {'RESULT_TOO_LARGE', 'OUTCOME_UNKNOWN', 'RESPONSE_TIMEOUT', 'INVALID_RESPONSE'})
 
@@ -571,11 +639,13 @@ class FinnoxProducer:
                 self._expire_browser()
                 if self.control and self.control.error:
                     invoke_error = self.control.error
+                    cause = getattr(invoke_error, '__cause__', None)
                     # The SDK ends control with CONNECTION_LOST when its MQTT link drops.
                     code, reason = ((invoke_error.code, invoke_error.reason) if invoke_error.code != 'CONNECTION_LOST'
                                     else ('LED_CONNECTION_LOST', self._connection_lost()['message']))
                     error = FinnoxError(code, reason, request_id=invoke_error.request_id,
-                                        result=invoke_error.result.raw if invoke_error.result else None)
+                                        result=invoke_error.result.raw if invoke_error.result else None,
+                                        cause_code=getattr(cause, 'code', None))
                     if self._passive_reply_fault(error):
                         self._stop_for_passive_fault(error)
                     else:
@@ -585,12 +655,197 @@ class FinnoxProducer:
             if self.active:
                 self._poll_device()
 
-    def browser_heartbeat(self, page):
+    def browser_heartbeat(self, page, *, playing=False):
         with self.lock:
+            playback = self._live_playback()
             if self.browser_page == page:
                 self.browser_seen = time.monotonic()
+            if playback and playback.page == page:
+                now = time.monotonic()
+                playback.seen = now
+                if playing and (playback.until is None or playback.continuous_play(now)):
+                    playback.play_seen = now
+                elif not playing:
+                    playback.play_seen = None
+
+    def _live_playback(self):
+        playback = self.browser_playback
+        now = time.monotonic()
+        limit = (playback.limit or playback.until) if playback else None
+        waiting_page = (playback and playback.armed and playback.stream and not playback.recovery_phase
+                        and playback.continuous_play(now))
+        if playback and (now - playback.seen >= BROWSER_TIMEOUT_SECONDS
+                         or limit is not None and now >= limit and not waiting_page):
+            self.browser_playback = playback = None
+        return playback
+
+    @staticmethod
+    def _verified_return(playback, permit, entered_ms):
+        lost = unsigned(permit.get('interrupted_at_unix_ms'))
+        verified = unsigned(permit.get('return_verified_at_unix_ms'))
+        return (playback.armed and bool(playback.stream) and playback.continuous_play(time.monotonic())
+                and 0 < lost <= playback.initial_expiry_ms and lost <= verified == entered_ms)
+
+    @staticmethod
+    def _retained_revalidation(playback, permit, now_ms):
+        """Verify a timely predecessor supplied again in the current ready proof."""
+        claim = permit.get('revalidation')
+        if not isinstance(claim, dict):
+            return False
+        if any(claim.get(key) != permit.get(key) for key in
+               ('recovery_id', 'previous_instance_id', 'previous_writer_id', 'instance_id')):
+            return False
+        staged_at = unsigned(claim.get('entered_at_unix_ms'))
+        staged_end = unsigned(claim.get('expires_at_unix_ms'))
+        ready_at = unsigned(permit.get('entered_at_unix_ms'))
+        ready_end = unsigned(permit.get('expires_at_unix_ms'))
+        if (playback.recovery_phase == 'revalidating' and staged_end != playback.recovery_expiry_ms):
+            return False
+        return ((0 < staged_at <= playback.initial_expiry_ms
+                 or FinnoxProducer._verified_return(playback, permit, staged_at))
+                and 0 < staged_end - staged_at <= RECOVERY_PHASES['revalidating'][1] * 1000
+                and staged_at <= ready_at < staged_end
+                and ready_at <= now_ms < ready_end
+                and 0 < ready_end - ready_at <= RECOVERY_PHASES['ready_window'][1] * 1000)
+
+    def _accept_playback_phase(self, device):
+        """Bind a staged Manager deadline once on a fresh device.state read."""
+        playback = self._live_playback()
+        if not playback or playback.until is None:
+            return
+        network = device.get('network') or {}
+        permit = playback_recovery(network)
+        instance = device.get('instance_id')
+        if playback.recovery_instance and instance != playback.recovery_instance:
+            self.browser_playback = None
+            return
+        phase = permit.get('phase')
+        recovery_id = permit.get('recovery_id')
+        if (not isinstance(phase, str) or phase not in RECOVERY_PHASES
+                or not isinstance(recovery_id, str) or not 0 < len(recovery_id) <= 128
+                or permit.get('schema') != 'finnox.led.playback_recovery/1'
+                or permit.get('cause') != playback.loss_cause
+                or permit.get('service_instance') not in (None, playback.service)
+                or permit.get('previous_instance_id') != playback.instance
+                or permit.get('previous_writer_id') != playback.writer
+                or device.get('uid') != playback.binding[0]):
+            return
+        if playback.recovery_id and recovery_id != playback.recovery_id:
+            self.browser_playback = None
+            return
+        expected, duration = RECOVERY_PHASES[phase]
+        expiry = unsigned(permit.get('expires_at_unix_ms'))
+        now_ms = time.time_ns() // 1_000_000
+        now = time.monotonic()
+        remaining = (expiry - now_ms) / 1000
+        if permit.get('state') != expected or remaining <= 0:
+            return
+        prior = permit.get('revalidation') if phase == 'ready_window' else permit
+        entered = unsigned(prior.get('entered_at_unix_ms')) if isinstance(prior, dict) else 0
+        verified_return = self._verified_return(playback, permit, entered) and entered <= now_ms
+        late_or_unclaimed = now >= playback.until or playback.recovery_id is None
+        if phase == 'ready_window':
+            if (late_or_unclaimed or 'revalidation' in permit) and not self._retained_revalidation(
+                    playback, permit, now_ms):
+                return
+        elif now >= playback.until and not (phase == 'revalidating' and verified_return
+                                                  and 0 < expiry - entered <= duration * 1000):
+            return
+        if playback.recovery_phase == phase:
+            # Repeated reads of a phase may shorten its lifetime, never renew it.
+            playback.until = min(playback.until, now + remaining)
+            playback.recovery_expiry_ms = min(expiry, playback.recovery_expiry_ms)
+            return
+        phases = tuple(RECOVERY_PHASES)
+        if playback.recovery_phase and phases.index(phase) < phases.index(playback.recovery_phase):
+            self.browser_playback = None
+            return
+        deadline = now + min(duration, remaining)
+        if phase == 'waiting_for_route':
+            playback.until = min(playback.until, deadline)
+        else:
+            if (not instance or instance == playback.instance or permit.get('instance_id') != instance
+                    or permit.get('old_output_stopped') is not True
+                    or playback_binding(device, playback.transport) != playback.binding
+                    or not confirmed_control_route(network.get('access') or {})
+                    or (device.get('led') or {}).get('writer', False) is not None):
+                return
+            if phase == 'ready_window' and (permit.get('safe_to_start') is not True
+                                            or permit.get('service_instance') != playback.service
+                                            or not active_driver_settings(device)):
+                return
+            if verified_return and playback.recovery_phase is None:
+                # The grant stays tied to the Manager's verified return. Polling
+                # preserves the page's intent but cannot refresh this deadline.
+                seconds = RECOVERY_PHASES['revalidating'][1] + RECOVERY_PHASES['ready_window'][1]
+                playback.limit = now + seconds - (now_ms - entered) / 1000
+            playback.until = min(playback.limit, deadline)
+            playback.recovery_instance = instance
+        playback.recovery_phase = phase
+        playback.recovery_id = recovery_id
+        playback.recovery_expiry_ms = expiry
+
+    @staticmethod
+    def _resume_proof(playback, device):
+        network = device.get('network') or {}
+        access = network.get('access') or {}
+        permit = playback_recovery(network)
+        led = device.get('led') or {}
+        template = led.get('template') or {}
+        effective = active_driver_settings(device)
+        instance = device.get('instance_id')
+        staged = (playback.recovery_id is not None or 'phase' in permit or 'recovery_id' in permit)
+        if staged and (not playback.recovery_id or playback.recovery_phase != 'ready_window'
+                       or playback.recovery_id != permit.get('recovery_id')
+                       or permit.get('phase') != 'ready_window'
+                       or playback.recovery_instance != instance
+                       or unsigned(permit.get('expires_at_unix_ms')) != playback.recovery_expiry_ms):
+            return False
+        if 'revalidation' in permit and not FinnoxProducer._retained_revalidation(
+                playback, permit, time.time_ns() // 1_000_000):
+            return False
+        return (playback.until is not None and time.monotonic() < playback.until and bool(playback.stream)
+                and access.get('current_control_path') == playback.transport and confirmed_control_route(access)
+                and device.get('fixture') is False and playback_binding(device, playback.transport) == playback.binding
+                and bool(instance) and instance != playback.instance and device.get('uid') == playback.binding[0]
+                and led.get('writer', False) is None
+                and template.get('output_mutation_blocked') is not True
+                and (template.get('stop_confirmation') or {}).get('state') != 'pending'
+                and effective is not None and effective['effective']['fps'] == playback.fps
+                and permit.get('schema') == 'finnox.led.playback_recovery/1'
+                and permit.get('state') == 'ready' and permit.get('cause') == playback.loss_cause
+                and permit.get('service_instance') == playback.service
+                and permit.get('previous_instance_id') == playback.instance
+                and permit.get('previous_writer_id') == playback.writer
+                and permit.get('instance_id') == instance
+                and permit.get('old_output_stopped') is True and permit.get('safe_to_start') is True
+                and unsigned(permit.get('expires_at_unix_ms')) > time.time_ns() // 1_000_000)
+
+    def _resume_state(self, page):
+        playback = self._live_playback()
+        if not (playback and playback.until is not None):
+            return None
+        device = self.device or {}
+        network = device.get('network') or {}
+        access = network.get('access') or {}
+        writer = ((device.get('led') or {}).get('writer') or {}).get('writer_id')
+        current_binding = playback_binding(device, playback.transport)
+        permit = playback_recovery(network)
+        if (self.control or writer and writer != playback.writer
+                or device and (device.get('uid') != playback.binding[0] or device.get('enabled') is False)
+                or access.get('mode') == ('wireless' if playback.transport == 'usb' else 'wired')
+                or access.get('current_control_path') in ('usb', 'wireless') and access['current_control_path'] != playback.transport
+                or current_binding and current_binding != playback.binding
+                or permit.get('state') == 'invalidated'):
+            self.browser_playback = None
+            return None
+        if playback.page != page:
+            return None
+        return {'state': 'ready' if self._ready() and self._resume_proof(playback, device) else 'waiting',
+                'token': playback.token}
 
     def _expire_browser(self):
+        self._live_playback()
         if self.browser_page is None or time.monotonic() - self.browser_seen < BROWSER_TIMEOUT_SECONDS:
             return
         try:
@@ -598,14 +853,15 @@ class FinnoxProducer:
         except FinnoxError as error:
             self.last_error = error.public()
 
-    def _ensure_control(self, admission, *, engineering_readback):
+    def _ensure_control(self, admission, *, engineering_readback, authorize=None):
         if self.control and self.control_settings == admission:
             return False
         if self.control:
             self._stop_full()
         target, generation, service = self.device, self.generation, self.client.service_instance
         path = ((target.get('network') or {}).get('access') or {}).get('current_control_path')
-        context = self.client.active_control(target, admission, route=self.route or path)
+        options = {'authorize': authorize} if authorize else {}
+        context = self.client.active_control(target, admission, route=self.route or path, **options)
         expected = (admission['effective']['mode'], admission['effective']['fps'])
         stack = ExitStack()
         started_ms = time.time_ns() // 1_000_000
@@ -703,7 +959,7 @@ class FinnoxProducer:
             and record.get('wireless_route') and callable(getattr(self.client, 'read_wireless_release_state', None)))
         return record
 
-    def snapshot(self, *, poll=True):
+    def snapshot(self, *, poll=True, browser_page=None):
         """Return a detached state dictionary for the selected LED Module and writer."""
         if poll:
             self._poll_device()
@@ -761,6 +1017,7 @@ class FinnoxProducer:
                 active=bool(self.active and driver_settings), settings=self.settings,
                 writer_id=self.writer_id, claimed=claimed,
                 browser_page=self.browser_page, browser_exit=self.browser_exit,
+                browser_resume=self._resume_state(browser_page),
                 sent=self.sent, skipped=self.skipped, last_result=self.last_result, last_command=self.last_command,
                 error=self.last_error, require_real=self.require_real, route=self.route,
                 sdk_version=self.client.sdk_version,
@@ -796,7 +1053,7 @@ class FinnoxProducer:
         return admission
 
     def start(self, settings, instance_id, *, settings_revision, engineering_readback=False,
-              browser_page=None, stress_grant=None, stress_writer_id=None):
+              browser_page=None, resume=False, stress_grant=None, stress_writer_id=None):
         """Acquire the current device writer and start output.
 
         Args:
@@ -820,6 +1077,12 @@ class FinnoxProducer:
             target = self._target(instance_id, read_only=True)
             if self.active:
                 self._error('OUTPUT_ACTIVE', 'LED Module 已经输出，请使用当前控制权更新内容')
+            playback = None
+            if resume:
+                if not browser_page or (self._resume_state(browser_page) or {}).get('state') != 'ready':
+                    self._error('LED_RESUME_UNAVAILABLE', '连接或播放条件已改变，请重新开始输出')
+                playback = self.browser_playback
+            self.browser_playback = None
             # Read the same device.state again at the write boundary. The SDK
             # checks the expected revision through acquire/configure as well.
             try:
@@ -836,22 +1099,44 @@ class FinnoxProducer:
             if retired_settings(observed):
                 self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
             target = self._target(instance_id)
-            result = self._start_frames(settings, target, settings_revision, engineering_readback)
+            def authorize(current):
+                if (time.monotonic() >= playback.until
+                        or time.monotonic() - playback.seen >= BROWSER_TIMEOUT_SECONDS
+                        or not self._resume_proof(playback, current)):
+                    self._error('LED_RESUME_UNAVAILABLE', '连接或播放条件已改变，请重新开始输出')
+            if playback:
+                authorize(observed)
+            result = self._start_frames(settings, target, settings_revision, engineering_readback,
+                                        authorize=authorize if playback else None)
+            if playback:
+                stream = ((self.device or {}).get('led') or {}).get('stream_id')
+                if not stream or stream == playback.stream or self.writer_id == playback.writer:
+                    self._stop_full()
+                    self._error('LED_RESUME_UNAVAILABLE', '未确认新的控制权和画面流，请重新开始输出')
             self.reattaching = False
             result['reattaching_uid'] = None
             if browser_page and self.control:
                 self.browser_page, self.browser_seen = browser_page, time.monotonic()
                 self.browser_exit = None
                 result.update(browser_page=browser_page, browser_exit=None)
+                network = target.get('network') or {}
+                transport = (network.get('access') or {}).get('current_control_path')
+                binding = playback_binding(target, transport)
+                if (binding and self.writer_id and target.get('fixture') is False
+                        and confirmed_control_route(network.get('access') or {})
+                        and transport in ('wireless', 'usb')):
+                    self.browser_playback = BrowserPlayback(browser_page, service['service_instance'],
+                        instance_id, self.writer_id, playback.token if playback else self.writer_id,
+                        binding, self.control.fps, self.browser_seen, transport=transport)
             return result
 
-    def _start_frames(self, settings, target, revision, engineering_readback=False):
+    def _start_frames(self, settings, target, revision, engineering_readback=False, *, authorize=None):
         admission = self._settings_revision(revision)
         if not frame_available(target):
             self._error('LED_FRAME_UNAVAILABLE', '当前设备未开放实时画板输出')
         self.passive_stop = self.last_release = self.route_shutdown = None
         try:
-            acquired = self._ensure_control(admission, engineering_readback=engineering_readback)
+            acquired = self._ensure_control(admission, engineering_readback=engineering_readback, authorize=authorize)
             if acquired and target.get('fixture') is False:
                 self._accept_device_read(self.client.refresh_device(self.device), self._check_epoch())
                 self._target(target['instance_id'])
@@ -913,7 +1198,7 @@ class FinnoxProducer:
         Args:
             body: Dictionary with instance_id, stream_id, an increasing
                 sequence, created_at_unix_ms in Unix milliseconds, and rgb
-                containing 192 integers from 0 to 255 in row-major RGB order.
+                containing 192 integers from 0 to 255 in raw MQTT RGB triplet order.
                 Apply any frame brightness scaling before passing rgb.
 
         Raises:
@@ -946,6 +1231,9 @@ class FinnoxProducer:
             receipt = invoke(self.control.frame, bytes(rgb), created_at_unix_ms=created, ttl_ms=200)
             if receipt.queued:
                 self.sent += 1
+                if self.browser_playback:
+                    self.browser_playback.armed = True
+                    self.browser_playback.stream = body['stream_id']
             else:
                 self.skipped += 1
             return dict(accepted=receipt.queued, completion_scope=receipt.completion_scope,
@@ -957,6 +1245,7 @@ class FinnoxProducer:
         self._error(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
 
     def _stop_full(self, *, engineering_readback=False):
+        self.browser_playback = None
         self.active = False
         control = self.control
         if self.device.get('fixture') is False and callable(getattr(control, 'release', None)):
@@ -967,6 +1256,7 @@ class FinnoxProducer:
             self._drop_control()
 
     def _stop_recorded(self, cause, *, engineering_readback=False):
+        self.browser_playback = None
         started = time.monotonic()
         access = (self.device.get('network') or {}).get('access') or {}
         record = dict(cause=cause, writer_id=self.writer_id, instance_id=self.device['instance_id'],
@@ -1484,7 +1774,7 @@ class FinnoxProducer:
                         route=route, writer_id=writer, capture=sample)
 
     def stop(self, instance_id, *, expected_writer_id=None, engineering_readback=False,
-             browser_page=None, browser_cause=None):
+             browser_page=None, browser_cause=None, cancel_playback=None):
         """Turn off the current output and return the resulting snapshot.
 
         Args:
@@ -1499,6 +1789,21 @@ class FinnoxProducer:
         """
         with self.lock:
             self._check_epoch()
+            playback = self.browser_playback
+            own_playback = playback and browser_page == playback.page
+            if cancel_playback:
+                if not own_playback or cancel_playback != playback.token:
+                    return self.snapshot(poll=False)
+                self.browser_playback = None
+                # A queued cancellation still matches a lease acquired by
+                # this intent, but cannot affect a later manual start.
+                if not self.control or self.browser_page != browser_page:
+                    return self.snapshot(poll=False)
+                instance_id, expected_writer_id = self.device['instance_id'], self.writer_id
+            elif own_playback and expected_writer_id in (None, playback.writer):
+                self.browser_playback = None
+                if playback.until is not None and not self.control:
+                    return self.snapshot(poll=False)
             released = self.last_release
             loss = self.route_shutdown or {}
             if (loss.get('instance_id') == instance_id and instance_id is not None

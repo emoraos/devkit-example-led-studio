@@ -1,4 +1,4 @@
-// File version: 0.3.60
+// File version: 0.3.66-rc.3
 // SPDX-License-Identifier: MIT
 const messages = {
   language: ['Language', '语言'],
@@ -47,15 +47,21 @@ const messages = {
   uidCopied: ['Full UID copied.', '已复制完整 UID。'],
   uidCopyFailed: ['Could not copy the UID.', '无法复制 UID。'],
   brightnessState: ['Output brightness', '输出亮度'],
-  canvasAria: ['64 × 64 drawing canvas', '64 × 64 画板'],
-  drawTitle: ['Comet canvas · 64 × 64', '彗星画板 · 64 × 64'],
-  drawCaption: ['Move the pointer to draw.', '移动指针绘制。'],
+  canvasAria: ['Drawing canvas with an 8 × 8 LED grid', '带 8 × 8 LED 网格的画板'],
+  drawTitle: ['Comet canvas · 8 × 8', '彗星画板 · 8 × 8'],
+  drawCaption: ['Draw with the USB-C and button edge at the bottom. X increases {0} and Y {1}. Both range from 1 to 8.', '按 USB-C 和按键边朝下的方向绘制。X 向{0}增大，Y 向{1}增大，两轴均为 1–8。'],
+  'axis.up': ['upward', '上'],
+  'axis.down': ['downward', '下'],
+  'axis.left': ['to the left', '左'],
+  'axis.right': ['to the right', '右'],
   fixedPreview: ['Preview uses fixed brightness.', '预览使用固定亮度。'],
   zeroBrightness: ['LED Module brightness is 0.', 'LED Module 亮度为 0。'],
-  inspectPixel: ['Hover to inspect RGB (0–255).', '悬停查看 RGB（0–255）。'],
+  inspectPixel: ['Hover to inspect a lamp coordinate and its output RGB (0–255).', '悬停查看灯珠坐标和输出 RGB（0–255）。'],
   online: ['Finnox connected', 'Finnox 已连接'],
   offline: ['Finnox disconnected', 'Finnox 未连接'],
   reconnectLamp: ['Waiting for the same LED Module', '等待原 LED Module 重新连接'],
+  resumePending: ['Waiting to resume wireless output. Turn off to cancel.', '等待恢复无线输出。点击「关灯」可取消。'],
+  resumeUnavailable: ['Wireless playback could not resume. Start output when ready.', '本次无线输出未恢复。设备就绪后请点击「开始输出」。'],
   wirelessReceiverUnavailable: ['The LED Module is in wireless mode. No usable 2.4G Receiver was detected. Switch to wired mode in EmoraOS Dev Kit Manager and connect the LED Module via USB.', 'LED Module 当前为无线模式，未检测到可用的 2.4G 接收机。请在 EmoraOS Dev Kit Manager 切换为有线模式，并通过 USB 连接 LED Module。'],
   wirelessReceiverNotReady: ['The LED Module is in wireless mode. Its 2.4G Receiver was detected and is not ready yet. Wait for wireless control, or switch to wired mode in EmoraOS Dev Kit Manager and connect the LED Module via USB.', 'LED Module 当前为无线模式，已检测到绑定的 2.4G 接收机，接收机尚未就绪。请等待无线控制恢复，或在 EmoraOS Dev Kit Manager 切换为有线模式并通过 USB 连接 LED Module。'],
   wirelessReceiverReconnecting: ['The 2.4G Receiver is reconnecting. Wait for wireless control to come back, or switch to wired mode in EmoraOS Dev Kit Manager and connect the LED Module via USB.', '2.4G 接收机正在重连。请等待无线控制恢复，或在 EmoraOS Dev Kit Manager 切换为有线模式并通过 USB 连接 LED Module。'],
@@ -128,6 +134,12 @@ const messages = {
   requestError: ['Request failed. Check the LED Module and try again.', '请求失败。请检查 LED Module 后重试。'],
   selectError: ['Select an online LED Module.', '请选择在线的 LED Module。'],
   writerError: ['Control has ended. Start output again.', '控制权已结束，请重新开始输出。'],
+  writerRetired: ['This session no longer controls the LED Module. Check the current owner before starting output.', '当前会话的控制权已失效。请查看当前持有人，再开始输出。'],
+  renewalEnded: ['Lease renewal failed and this page stopped sending. Confirm the previous output has stopped before starting again.', '续租失败，画面发送已停止。请确认上一会话已关断后再开始输出。'],
+  resultTooLarge: ['The service could not return the full result. Check the original operation or the device state.', '服务未能返回完整结果。请查看原操作回执或设备状态。'],
+  renewalResultTooLarge: ['The service sent an incomplete result during renewal and this page stopped sending. Check whether the previous output has stopped.', '续租期间未取得完整结果，画面发送已停止。请确认上一会话已关断。'],
+  renewalUnconfirmed: ['Renewal could not be confirmed and this page stopped sending. Check the original result and whether output has stopped.', '续租待确认，画面发送已停止。请查看原回执并确认关断状态。'],
+  stopReceiptPending: ['The previous stop is awaiting confirmation. Check the original stop result before starting again.', '上一会话的关断待确认。请查看原关断回执，再开始输出。'],
   startWriterUnconfirmed: ['LED Studio could not verify control ownership after starting. Check the selected LED Module and its connection in EmoraOS Dev Kit Manager, then try again.', '开始输出后，LED Studio 未能确认控制权。请在 EmoraOS Dev Kit Manager 检查所选 LED Module 及其连接，再重试。'],
   originalResultPending: ['Finnox is still checking the previous output command. Wait for its result before starting again.', 'Finnox 仍在查询上一条输出命令。请等原命令结单后再开始输出。'],
   stopFirst: ['Turn off output before selecting another LED Module.', '请先关灯，再选择另一台 LED Module。'],
@@ -140,7 +152,7 @@ const messages = {
   rfTimeout: ['The wireless reservation timed out. Start output again. If this repeats, check the LED Module connection in EmoraOS Dev Kit Manager.', '无线预约超时。请重新开始输出。如果再次超时，请在 EmoraOS Dev Kit Manager 检查 LED Module 的连接。'],
   settingsChanged: ['Output settings or the LED Module connection changed. Check the current settings, then start output again.', '输出设置或 LED Module 的连接已变化。请确认当前设置后重新开始输出。'],
   rfPlanExpired: ['The wireless reservation timed out before the settings took effect. Check that the LED Module is online, then try again.', '无线预约已超时，未应用新设置。请确认 LED Module 在线后重试。'],
-  'studio.lampDisconnected': ['The LED Module disconnected and output stopped. Start output again after the LED Module reconnects.', 'LED Module 连接已中断，输出已停止。重新连接后请重新开始输出。'],
+  'studio.lampDisconnected': ['The LED Module disconnected and this page stopped sending. Confirm the previous output has stopped before starting again.', 'LED Module 连接已中断，画面发送已停止。请确认上一会话已关断后再开始输出。'],
   'battery.stale': ['Battery reading out of date', '电量待更新'],
 };
 
@@ -161,17 +173,23 @@ export function t(key, ...values) {
 const errorGroups = {
   apiUnavailable: ['STUDIO_HTTP_UNREACHABLE'],
   apiBadResponse: ['STUDIO_HTTP_ERROR'],
+  resumeUnavailable: ['LED_RESUME_UNAVAILABLE'],
   settingsUnavailable: ['LED_SETTINGS_NOT_ACTIVE'],
   adapterDetailsPending: ['LED_ADAPTER_DETAILS_UNCONFIRMED'],
   selectError: ['NO_DEVICE', 'WRONG_DEVICE', 'DEVICE_NOT_FOUND', 'DEVICE_UNAVAILABLE', 'REAL_DEVICE_REQUIRED', 'REAL_DEVICE_UNAVAILABLE', 'REAL_DEVICE_NOT_DISCOVERED', 'AMBIGUOUS_UID', 'FIXTURE_NOT_ALLOWED'],
   retryDiscovery: ['STALE_DEVICE', 'STALE_SERVICE', 'STALE_CONNECTION', 'FINNOX_OFFLINE', 'CONNECTION_LOST', 'SERVICE_OFFLINE', 'LED_ROUTE_CHANGED', 'LED_ROUTE_UNAVAILABLE', 'ROUTE_UNAVAILABLE', 'LED_LIVE_ADAPTER_UNAVAILABLE'],
-  writerError: ['NO_WRITER', 'NO_FRAME_STREAM', 'CONTROL_EXPIRED', 'STALE_FRAME_STREAM', 'LEASE_EXPIRED', 'RENEW_FAILED', 'INSTANCE_CHANGED'],
+  writerError: ['NO_WRITER', 'NO_FRAME_STREAM', 'CONTROL_EXPIRED', 'STALE_FRAME_STREAM', 'INSTANCE_CHANGED'],
+  writerRetired: ['STALE_WRITER', 'SESSION_ENDED'],
+  renewalEnded: ['LEASE_EXPIRED', 'RENEW_FAILED'],
+  renewalUnconfirmed: ['RENEW_CONFIRMATION_TIMEOUT'],
+  resultTooLarge: ['RESULT_TOO_LARGE'],
+  stopReceiptPending: ['LED_STOP_UNCONFIRMED', 'RELEASE_UNCONFIRMED'],
   originalResultPending: ['LED_ORIGINAL_RESULT_PENDING'],
   stopFirst: ['OUTPUT_ACTIVE'],
   busyError: ['LED_DEVICE_BUSY', 'LED_SETTINGS_RATE_LIMIT', 'LED_TEMPLATE_QUEUE_FULL', 'LED_WRITER_BUSY',
     'LED_SETTINGS_BUSY', 'LED_SETTINGS_WRITER_ACTIVE', 'LED_SETTINGS_RF_RECEIVER_BUSY', 'LED_SETTINGS_RF_SHARED'],
   // These runtime errors describe the current route, not saved configuration.
-  routePending: ['LED_SETTINGS_ROUTE_UNAVAILABLE', 'LED_SETTINGS_RF_NOT_READY', 'LED_SETTINGS_WIRELESS_ROUTE_TIMEOUT', 'LED_SETTINGS_PLAN_ROUTE_LOST'],
+  routePending: ['ROUTE_RETIRED', 'LED_SETTINGS_ROUTE_UNAVAILABLE', 'LED_SETTINGS_RF_NOT_READY', 'LED_SETTINGS_WIRELESS_ROUTE_TIMEOUT', 'LED_SETTINGS_PLAN_ROUTE_LOST'],
   rfPlanExpired: ['LED_SETTINGS_RF_PLAN_EXPIRED'],
   rfTimeout: ['LED_SETTINGS_PLAN_TIMEOUT', 'LED_SETTINGS_PLAN_INTERRUPTED', 'LED_SETTINGS_VERIFICATION_TIMEOUT', 'LED_SETTINGS_FRAME_PROOF_TIMEOUT'],
   settingsChanged: ['LED_SETTINGS_STALE', 'LED_SETTINGS_CHANGED'],
@@ -180,14 +198,16 @@ const errorGroups = {
   frameSettingsRequired: ['LED_TEMPLATE_REMOVED', 'LED_WIRELESS_LOCAL_EFFECT_PAUSED', 'LED_WIRELESS_LOCAL_EFFECT_RETIRED', 'LED_TEMPLATE_STRESS_DISABLED', 'LED_LOCAL_EFFECT_RATE', 'LED_SETTINGS_UNSUPPORTED_RATE'],
   capabilityError: ['CAPABILITY_UNAVAILABLE', 'LED_FRAME_UNAVAILABLE'],
   sdkUpdate: ['SDK_VERSION', 'LED_SETTINGS_SDK_UNAVAILABLE', 'INVALID_LED_SETTINGS'],
-  unknownAction: ['OUTCOME_UNKNOWN', 'RESPONSE_TIMEOUT', 'LOCAL_WAIT_TIMEOUT', 'RELEASE_UNCONFIRMED', 'RESULT_TOO_LARGE', 'INVALID_RESPONSE',
+  unknownAction: ['OUTCOME_UNKNOWN', 'RESPONSE_TIMEOUT', 'LOCAL_WAIT_TIMEOUT', 'INVALID_RESPONSE',
     'LED_SETTINGS_RELEASE_TIMEOUT', 'LED_SETTINGS_RF_CLEANUP_UNCONFIRMED'],
 };
 const errorLabels = new Map(Object.entries(errorGroups).flatMap(([label, codes]) => codes.map(code => [code, label])));
+const renewalCauseLabels = new Map([['STALE_WRITER', 'writerRetired'], ['RESULT_TOO_LARGE', 'renewalResultTooLarge']]);
 
 export function errorText(error) {
   const code = error?.code ?? error?.result?.error?.code;
   const validCode = typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code);
-  const label = errorLabels.get(code) ?? 'requestError';
+  const leaseEnded = ['LEASE_EXPIRED', 'RENEW_FAILED', 'RENEW_CONFIRMATION_TIMEOUT'].includes(code);
+  const label = (leaseEnded ? renewalCauseLabels.get(error?.cause_code) : null) ?? errorLabels.get(code) ?? 'requestError';
   return validCode ? t('resultRef', t(label), code) : t(label);
 }

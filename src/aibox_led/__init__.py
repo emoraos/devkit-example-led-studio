@@ -1,4 +1,4 @@
-# File version: 0.3.58
+# File version: 0.3.66
 # SPDX-License-Identifier: MIT
 """Shared LED driver settings and EmoraOS Dev Kit Manager Python SDK compatibility helpers."""
 
@@ -9,7 +9,8 @@ from packaging.version import InvalidVersion, Version
 # numbers writes <session>:<seq> with emoraos_manager._ids.RequestIds (D6).
 SDK_DISTRIBUTION = "emoraos-manager"
 SDK_PRODUCT_NAME = "EmoraOS Dev Kit Manager Python SDK"
-SDK_REQUIREMENT = ">=0.4,<0.5"
+# This release uses the same frozen LED coordinates as this paired SDK.
+SDK_REQUIREMENT = "===0.4.3"
 _SDK_VERSIONS = SpecifierSet(SDK_REQUIREMENT)
 LED_SETTINGS_SCHEMA = "finnox.led.settings/1"
 FRAME_RATES = (25, 50)

@@ -1,4 +1,4 @@
-# File version: 0.3.60
+# File version: 0.3.64
 # SPDX-License-Identifier: MIT
 """Browser contract tests with synthetic devices and a local static server."""
 
@@ -373,3 +373,63 @@ def test_uid_summaries_disambiguate_but_selection_and_copy_keep_full_ids(page):
     first["network"]["access"]["wireless_receiver"]["device_id"] = "receiver_E339E3"
     expect(browser.locator("#mcu-frames")).to_have_text("—")
     expect(browser.locator("#copy-receiver-uid")).to_be_hidden()
+
+
+def test_sender_waits_for_fresh_canvas_after_render_stall(page):
+    browser, url = page
+    state = frame_browser_state()
+    target = state["selected"]
+    frames = []
+    browser.add_init_script("""(() => {
+      const raf=window.requestAnimationFrame.bind(window);
+      let paused=false, held=null;
+      window.pauseLedPaint=()=>{paused=true; return Date.now();};
+      window.continueLedPaint=()=>{
+        paused=false;
+        if(held){ const draw=held; held=null; raf(draw); }
+        return Date.now();
+      };
+      window.requestAnimationFrame=callback=>{
+        if(callback.name !== 'draw') return raf(callback);
+        return raf(ts=>{ if(paused) held=callback; else callback(ts); });
+      };
+    })()""")
+
+    def endpoint(request):
+        operation = request.request.url.rsplit("/", 1)[-1]
+        if operation == "start":
+            owner = request.request.headers.get("x-studio-page")
+            state.update(active=True, claimed=True, writer_id="writer", browser_page=owner)
+            target["led"].update(writer={"writer_id": "writer"}, stream_id="stream")
+        elif operation == "frame":
+            frames.append(request.request.post_data_json)
+            request.fulfill(json={"accepted": True})
+            return
+        elif operation == "stop":
+            state.update(active=False, claimed=False, writer_id=None, browser_page=None)
+            target["led"].update(writer=None, stream_id=None)
+        request.fulfill(json=state)
+
+    browser.route("**/api/**", endpoint)
+    browser.goto(url)
+    browser.locator("#orbit").check()
+    browser.locator("#start").click()
+    expect(browser.locator("#stop")).to_be_enabled()
+    browser.wait_for_function("() => window.ledStudio.producer.sequence >= 5")
+    paused = browser.evaluate("window.pauseLedPaint()")
+    browser.wait_for_timeout(160)
+    count_at_stall = len(frames)
+    browser.wait_for_timeout(450)
+    assert count_at_stall >= 5 and len(frames) == count_at_stall
+    assert all(int(f["created_at_unix_ms"]) <= paused for f in frames)
+    assert browser.evaluate("window.ledStudio.producer.writerId") == "writer"
+    resumed = browser.evaluate("window.continueLedPaint()")
+    browser.wait_for_function("(count) => window.ledStudio.producer.sequence >= count + 3", arg=count_at_stall)
+    browser.wait_for_timeout(120)
+    new = frames[count_at_stall:]
+    assert len(new) >= 3
+    assert all(int(f["created_at_unix_ms"]) >= resumed for f in new)
+    assert {f["stream_id"] for f in new}=={"stream"}
+    assert len({f["created_at_unix_ms"] for f in frames})==len(frames)
+    browser.locator("#stop").click()
+    expect(browser.locator("#stop")).to_be_disabled()

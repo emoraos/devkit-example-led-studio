@@ -1,4 +1,4 @@
-// File version: 0.3.55
+// File version: 0.3.68
 // SPDX-License-Identifier: MIT
 // Browser transport for the local producer. MQTT credentials stay in Python.
 import {connectionState} from './connection-state.js';
@@ -104,6 +104,8 @@ export class Producer extends EventTarget {
     this.lastAck = {}; this.settings = null; this.stopped = false;
     this.pageId = pageId;
     this.pageOwnsWriter = true;
+    this.playbackRequested = false;
+    this.stopRequested = false;
     this.linkMemory = new Map(); this.linkState = 'disconnected';
     if (!previewOnly) this.timer = setInterval(() => this.poll(), 500);
   }
@@ -120,7 +122,10 @@ export class Producer extends EventTarget {
     // A live background tab still owns its writer. The server expires the
     // writer only if this page actually stops delivering heartbeats.
     const heartbeat = path === 'status' && !this.stopped && !this.stopInFlight && !this.exitInFlight;
-    if (this.pageId && (heartbeat || path === 'start' || path === 'stop')) headers['X-Studio-Page'] = this.pageId;
+    if (this.pageId && (heartbeat || path === 'start' || path === 'resume' || path === 'stop'))
+      headers['X-Studio-Page'] = this.pageId;
+    if (this.pageId && heartbeat && this.playbackRequested)
+      headers['X-Studio-Playback-Intent'] = 'play';
     if (exitCause) headers['X-Studio-Exit'] = exitCause;
     let response, value;
     try {
@@ -162,6 +167,8 @@ export class Producer extends EventTarget {
     this.adapterDetailsPending = value.adapter_details_pending === true;
     this.frameSettingsRequired = value.frame_settings_required === true || output?.mode === 'effect';
     this.reattachingUid = value.reattaching_uid;
+    this.resumeState = value.browser_resume?.state;
+    if (value.browser_resume?.token) this.resumeToken = value.browser_resume.token;
     this.activeControlApi = value.active_control_api === true;
     this.active = Boolean(value.active && this.driverSettings); this.claimed = Boolean(value.claimed);
     this.writerId = value.writer_id; this.sent = value.sent; this.skipped = value.skipped;
@@ -207,6 +214,7 @@ export class Producer extends EventTarget {
     this.note(null);
   }
   async select(deviceId) {
+    this.playbackRequested = false;
     await this.api('select', {device_id:deviceId});
     this.note(null);
   }
@@ -239,23 +247,40 @@ export class Producer extends EventTarget {
   }
   supports(mode) { return this.capabilities[mode] === true; }
   get mode() { return this.driverSettings ? 'canvas' : null; }
-  async start(settings) {
+  get canCancelResume() {
+    return this.playbackRequested && Boolean(this.resumeToken && (this.resumeState || this.resuming));
+  }
+  resumeFromFreshFrame(settings) {
+    if (this.canCancelResume && this.resumeState === 'ready' && this.ready && !this.active &&
+        this.supports(this.mode) && !this.otherOwner && !this.startInFlight && !this.stopInFlight &&
+        !this.exitInFlight && !this.stopped) {
+      this.resumeState = null;
+      void this.start(settings, {resume:true}).catch(error => this.note(error));
+    }
+  }
+  async start(settings, {resume=false}={}) {
     if (!this.ready || this.stopped || this.exitInFlight) throw localError('DEVICE_UNAVAILABLE');
     if (this.active || this.startInFlight || this.stopInFlight) throw localError('OUTPUT_ACTIVE');
     if (!this.supports(this.mode)) throw localError('LED_SETTINGS_NOT_ACTIVE');
     const instanceId = this.selected.instance_id, admission = this.driverSettings;
+    this.playbackRequested = true;
+    this.stopRequested = false;
+    this.resuming = resume;
     this.starting = this.mode;
     // Capture START independently of delayed edits and change listeners.
-    const start = this.api('start', {settings, instance_id:instanceId, settings_revision:admission.revision});
+    const start = this.api(resume ? 'resume' : 'start',
+      {settings, instance_id:instanceId, settings_revision:admission.revision});
     this.startInFlight = start;
     this.changed();
     try {
       await start;
       this.revision++;
     } catch (error) {
+      this.playbackRequested = false;
       if (error.detail) error.detail = {...error.detail, studio_operation:'start'};
       throw error;
     } finally {
+      this.resuming = false;
       this.starting = null;
       this.startInFlight = null;
       this.changed();
@@ -285,15 +310,23 @@ export class Producer extends EventTarget {
     await this.api('update', body);
     this.revision++;
   }
-  frame(rgb) {
+  frame(rgb, createdAt=Date.now()) {
     if (!(this.ready && this.active && this.claimed && this.pageOwnsWriter && !this.stopInFlight &&
-          !this.exitInFlight && !this.stopped && this.mode === 'canvas' && this.supports('canvas'))) return false;
-    if (this.frameBusy) { this.skipped++; return false; }
-    this.frameBusy = true;
-    const originalTime = Date.now(), sequence = ++this.sequence;
+          !this.exitInFlight && !this.stopped && !this.stopRequested &&
+          this.mode === 'canvas' && this.supports('canvas'))) return false;
     const instanceId = this.selected.instance_id, streamId = this.status.led?.stream_id;
+    // One HTTP frame per current stream. A late reply from the retired
+    // attachment cannot delay or unlock its successor. Render supplies the
+    // latest complete paint; no image from the interruption is buffered.
+    const pending = this.framePending;
+    if (pending && pending.instanceId === instanceId && pending.streamId === streamId) {
+      this.skipped++; return false;
+    }
+    const flight = {instanceId, streamId};
+    this.framePending = flight;
+    const sequence = ++this.sequence;
     this.lastFrame = rgb.slice();
-    this.api('frame', {rgb:[...rgb], sequence:String(sequence), created_at_unix_ms:String(originalTime),
+    this.api('frame', {rgb:[...rgb], sequence:String(sequence), created_at_unix_ms:String(createdAt),
       instance_id:instanceId, stream_id:streamId}).then(result => {
       if(this.selected?.instance_id !== instanceId || this.status.led?.stream_id !== streamId)return;
       if (result.sent !== undefined) this.sent = result.sent;
@@ -301,14 +334,17 @@ export class Producer extends EventTarget {
     }).catch(error => {
       if(!this.active || this.selected?.instance_id !== instanceId || this.status.led?.stream_id !== streamId)return;
       this.active = false; this.note(error); this.changed();
-    }).finally(() => { this.frameBusy = false; });
+    }).finally(() => { if (this.framePending === flight) this.framePending = null; });
     return true;
   }
   async stop(cause = 'click') {
     if (this.stopInFlight) return this.stopInFlight;
-    if (!this.selected || !this.pageOwnsWriter || (cause !== 'click' && !this.exitOwner)) return;
+    const cancel = this.canCancelResume;
+    this.playbackRequested = false;
+    this.stopRequested = true;
+    if (!cancel && (!this.selected || !this.pageOwnsWriter || (cause !== 'click' && !this.exitOwner))) return;
     this.startEdit = null;
-    const owner = this.exitOwner ?? {instance_id:this.selected.instance_id};
+    const owner = cancel ? {cancel_playback:this.resumeToken} : this.exitOwner ?? {instance_id:this.selected.instance_id};
     this.stopInFlight = this.api('stop', owner, cause);
     this.changed();
     try { return await this.stopInFlight; }
@@ -316,6 +352,7 @@ export class Producer extends EventTarget {
   }
   async exit(cause) {
     if (this.exitInFlight) return this.exitInFlight;
+    if (this.canCancelResume) return this.stop(cause);
     const start = this.startInFlight;
     if (!this.exitOwner && !start) return;
     this.startEdit = null;

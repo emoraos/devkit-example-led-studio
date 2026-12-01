@@ -1,18 +1,18 @@
-# File version: 0.3.60
+# File version: 0.3.68
 [build-system]
 requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "aibox-led-studio"
-version = "0.3.60"
+version = "0.3.68"
 description = "LED Studio sends full frames to the EmoraOS Dev Kit LED Module"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "LED Studio contributors"}]
 requires-python = ">=3.11"
-dependencies = ["emoraos-manager>=0.4,<0.5", "packaging>=21"]
+dependencies = ["emoraos-manager===0.4.3", "packaging>=21"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "playwright>=1.50"]
@@ -26,7 +26,7 @@ where = ["src"]
 # Preserve the existing browser launcher's relative paths without changing code.
 [tool.setuptools.data-files]
 "share/aibox-led-studio" = ["launch.py", "web_server.py", "README.md", "README.zh-CN.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "file_versions.json"]
-"share/aibox-led-studio/examples" = ["examples/control_lamp.py", "examples/sdk_frame.py"]
+"share/aibox-led-studio/examples" = ["examples/control_lamp.py", "examples/sdk_frame.py", "examples/sdk_frame_recovery.py"]
 "share/aibox-led-studio/web/dist" = ["web/dist/*.html", "web/dist/*.css", "web/dist/*.js"]
 
 [tool.pytest.ini_options]

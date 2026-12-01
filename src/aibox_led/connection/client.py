@@ -1,4 +1,4 @@
-# File version: 0.3.58
+# File version: 0.3.65
 # SPDX-License-Identifier: MIT
 """Discover Finnox lamps and manage connections through the public SDK.
 
@@ -90,10 +90,11 @@ class FinnoxError(RuntimeError):
         result: Original result data, or None if the service supplied no result.
     """
     def __init__(self, code, message, *, request_id="", result=None, next_step="",
-                 release_result=None, startup_writer_id=None, startup_status=None):
+                 release_result=None, startup_writer_id=None, startup_status=None, cause_code=None):
         super().__init__(message)
         self.code, self.request_id = code, request_id or ""
         self.result, self.next_step = copy.deepcopy(result), next_step
+        self.cause_code = cause_code
         self.release_result = release_result
         self.startup_writer_id, self.startup_status = startup_writer_id, startup_status
         self.readback = None
@@ -104,6 +105,8 @@ class FinnoxError(RuntimeError):
     def public(self):
         """Return a JSON-compatible error for presentation or logging."""
         value = {"code": self.code, "message": str(self), "request_id": self.request_id}
+        if self.cause_code:
+            value["cause_code"] = self.cause_code
         if self.result is not None:
             value["result"] = copy.deepcopy(self.result)
         if self.readback is not None:
@@ -235,7 +238,7 @@ class FinnoxClient:
                 observed['led_settings'] = invoke(handle.read_settings, timeout=remaining)
         return observed
 
-    def active_control(self, target, admission, *, route):
+    def active_control(self, target, admission, *, route, authorize=None):
         if not self.active_control_api:
             raise FinnoxError('LED_SETTINGS_SDK_UNAVAILABLE', f'当前 {SDK_PRODUCT_NAME} 未提供按驱动设置申请灯光控制权的接口')
         handle = self.led(target)
@@ -248,6 +251,8 @@ class FinnoxClient:
             raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
         if active_driver_settings(handle.info.raw) != admission:
             raise FinnoxError('LED_SETTINGS_CHANGED', '申请控制权时读到的生效设置已改变，请重新开始')
+        if authorize:
+            authorize(handle.info.raw)
         return context
 
     def read_wireless_release_state(self, prior, *, service, generation, timeout, reselect_receiver=False):

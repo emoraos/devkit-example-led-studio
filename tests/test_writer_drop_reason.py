@@ -1,10 +1,12 @@
-# File version: 0.3.55
+# File version: 0.3.65
 # SPDX-License-Identifier: MIT
 """Report why the producer ended its writer without changing when it ends it."""
 
 from contextlib import ExitStack
 import time
 from types import SimpleNamespace
+
+from emoraos_manager import FinnoxError as SDKError
 
 from aibox_led.lighting.controller import FinnoxProducer
 
@@ -89,5 +91,34 @@ def test_slow_status_reads_keep_the_writer_until_the_sdk_ends_it():
         assert producer.last_error["code"] == "LEASE_EXPIRED"
         # A new start still needs a fresh read: the old one no longer admits.
         assert producer._driver_settings() is None
+    finally:
+        producer.close()
+
+
+def test_oversized_device_state_during_renewal_keeps_its_cause_and_stops_original_writer(monkeypatch):
+    producer, _ = holding_writer()
+    try:
+        def stop_original():
+            writer = producer.writer_id
+            producer._drop_control()
+            return {"writer_id": writer}
+
+        monkeypatch.setattr(producer, "_stop_full", stop_original)
+        monkeypatch.setattr(producer, "_poll_device", lambda: None)
+        with producer.lock:
+            producer.device = dict(device(), fixture=False, led={"writer": {"writer_id": "original"}})
+            producer.writer_id = "original"
+            failure = SDKError("LEASE_EXPIRED", "renewal ended")
+            failure.__cause__ = SDKError("RESULT_TOO_LARGE", "device.state overflow without a Result")
+            producer.control.error = failure
+            producer.control.last_result = None
+        until = time.monotonic() + 2
+        while producer.control is not None and time.monotonic() < until:
+            time.sleep(.02)
+        with producer.lock:
+            assert not producer.active
+            assert producer.last_error["code"] == "LEASE_EXPIRED"
+            assert producer.last_error["cause_code"] == "RESULT_TOO_LARGE"
+            assert producer.passive_stop["response"]["writer_id"] == "original"
     finally:
         producer.close()

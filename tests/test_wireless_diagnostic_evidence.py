@@ -1,4 +1,4 @@
-# File version: 0.3.58
+# File version: 0.3.66
 # SPDX-License-Identifier: MIT
 """Exercise the wireless soak producer and its original-result accounting."""
 
@@ -168,7 +168,7 @@ def test_frame_window_keeps_evidence_and_limits_missing_status(monkeypatch, faul
 def test_failed_diagnostic_stops_only_original_writer_once(monkeypatch, stop_accepted):
     args = SimpleNamespace(mode="frame", route="wireless", fps=50, uid="LAMP", check=False)
     before = deepcopy(OPENED)
-    before.update(writer_id=None, active=False, sdk_version="0.4.0")
+    before.update(writer_id=None, active=False, sdk_version="0.4.3")
     before["selected"]["led"] = {"native": {"backend": "rf_native_owner"}, "template": {"on": False}}
     playing = {**OPENED, "claimed": True, "active": True}
     failed = {"writer_id": "writer", "service_instance": IDENTITY[0], "instance_id": IDENTITY[1],

@@ -1,4 +1,4 @@
-# File version: 0.3.56
+# File version: 0.3.66
 # SPDX-License-Identifier: MIT
 """Open a scoped, headless lamp session for common output operations."""
 
@@ -50,8 +50,8 @@ class Lamp:
         """Submit one 8 × 8 frame and return the original queue receipt.
 
         Args:
-            rgb: Iterable of 192 integers from 0 to 255, in row-major RGB order
-                from the top left, with brightness already applied.
+            rgb: Iterable of 192 integers from 0 to 255 in raw MQTT RGB triplet
+                order, with brightness already applied.
 
         Raises:
             FinnoxError: The mode, stream, writer or frame is invalid.

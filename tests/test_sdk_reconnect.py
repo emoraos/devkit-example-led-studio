@@ -1,4 +1,4 @@
-# File version: 0.3.58
+# File version: 0.3.66
 # SPDX-License-Identifier: MIT
 """LED Studio SDK lifecycle: automatic reconnect, writer ends with the link (D11, D5, D6)."""
 
@@ -174,10 +174,11 @@ def test_sdk_connection_lost_is_reported_as_the_lamp_disconnect():
         producer.close()
 
 
-def test_requires_the_sdk_with_reconnect_and_session_request_ids():
-    assert not sdk_supports("0.3.9")
-    assert sdk_supports("0.4.0") and sdk_supports("0.4.1")
-    assert not sdk_supports("0.5.0")
+def test_coordinate_release_requires_the_paired_sdk_with_session_request_ids():
+    assert sdk_supports("0.4.3")
+    for invalid in (None, "invalid", "0.3.9", "0.4.2", "0.4.3rc2", "0.4.3rc3",
+                    "0.4.3+local", "0.4.3.post1", "0.4.4a1", "0.5.0"):
+        assert not sdk_supports(invalid)
     from emoraos_manager._ids import RequestIds  # The SDK numbers every LED Studio write.
 
     assert RequestIds.valid(RequestIds().next())

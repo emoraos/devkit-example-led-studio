@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.60 -->
+<!-- File version: 0.3.68 -->
 
 [简体中文](README.zh-CN.md)
 
@@ -10,7 +10,7 @@ LED Studio draws on a 64 × 64 canvas and sends 8 × 8 RGB frames to an EmoraOS 
 
 Install Git and Python 3.11 or newer. Install Node.js 20 or newer if you plan to run the JavaScript tests.
 
-Open the LED Studio source checkout supplied with your release. For a repeatable EmoraOS Dev Kit Manager bundle build, use the LED Studio commit recorded in the release handoff. LED Studio 0.3.60 uses the EmoraOS Dev Kit Manager Python SDK 0.4 series.
+Open the LED Studio source checkout supplied with your release. For a repeatable EmoraOS Dev Kit Manager bundle build, use the LED Studio commit recorded in the release handoff. LED Studio 0.3.66 uses frozen coordinate revision 3 and requires the paired EmoraOS Dev Kit Manager Python SDK 0.4.3.
 
 ## Try the offline preview
 
@@ -24,7 +24,7 @@ Open [the offline preview](http://127.0.0.1:8080/?preview=1). Move the pointer o
 
 In EmoraOS Dev Kit Manager, select the LED Module, verify a USB or wireless control connection, and apply **Full frames** at **25 or 50 Hz**. Export an **operator** application access JSON and set `FINNOX_APP_ACCESS` to its path. Set `FINNOX_LED_UID` to the selected LED Module’s full 24-character hexadecimal UID. Keep the access file outside this checkout.
 
-Set `EMORAOS_MANAGER_SDK_WHEEL` to the full path of the versioned EmoraOS Dev Kit Manager Python SDK wheel (`emoraos_manager-*.whl`) from the developer package. The distribution is `emoraos-manager` and the Python import is `emoraos_manager`.
+Set `EMORAOS_MANAGER_SDK_WHEEL` to the full path of the paired `emoraos_manager-0.4.3-py3-none-any.whl`. The distribution is `emoraos-manager` and the Python import is `emoraos_manager`.
 
 ```sh
 python3 -m venv .venv
@@ -45,9 +45,13 @@ The launcher prints a loopback URL. Click **Start output** and use **Turn off** 
 
 Edit and preview the canvas before starting. The page waits for EmoraOS Dev Kit Manager to confirm the selected LED Module’s full-frame settings. Old links and saved output settings open the canvas. When the page asks for full-frame settings, apply them in EmoraOS Dev Kit Manager and then click **Start output**.
 
-Click **Turn off** or close the controlling tab to release its writer. Switching tabs or opening another LED Studio tab leaves the writer with the original page. LED Studio releases its writer after eight seconds without a page heartbeat. Background timer throttling can reduce the rate of live drawing. After reconnecting, check the confirmed settings and click **Start output** again.
+Click **Turn off** or close the controlling tab to release its writer. Switching tabs or opening another LED Studio tab leaves the writer with the original page. LED Studio releases its writer after eight seconds without a page heartbeat. Background timer throttling can reduce the rate of live drawing. The stream waits for a fresh canvas render and keeps its original creation time. If the original page is still playing when the wireless link briefly drops, it can resume after EmoraOS Dev Kit Manager confirms the same binding, the old output has stopped and the new settings are active. **Turn off** cancels the pending playback. Manager applies a separate deadline to checking the connection, verifying settings and resuming playback. When automatic recovery is unavailable, check the confirmed settings and click **Start output**.
 
 LED Module choices show the first eight hexadecimal characters of the hardware UID and add two at a time when visible choices collide. Diagnostics shows the full selected UID and provides a copy action.
+
+View the LED Module from its light-emitting face with the USB-C and button edge at the bottom. The drawing canvas and the matrix pointer use the SDK's same face layout. The canvas caption gives both axis directions. Each user coordinate ranges from 1 through 8.
+
+On this face, (2,3) is cascade position 11. The native battery ring starts at (5,8), cascade position 40. (8,5) is cascade position 61.
 
 ### Python without a browser
 
@@ -55,7 +59,12 @@ For the shortest direct SDK example, use the operator access file and your LED M
 
 ```sh
 python examples/sdk_frame.py "$FINNOX_APP_ACCESS" "$FINNOX_LED_UID"
+python examples/sdk_frame.py "$FINNOX_APP_ACCESS" "$FINNOX_LED_UID" --point 2 3
 ```
+
+The point example uses `pixel_frame()` from the matching SDK to pack a user coordinate. The resulting 192 RGB888 bytes go straight to `control.frame()`.
+
+For a long-running Python UI, see [the cancelable playback example](examples/sdk_frame_recovery.py). Run `play()` in one worker and set its stop event when the user stops playback or closes the UI. A renewal failure can open one replacement stream in the same process after the original STOP is confirmed and readback shows the same control scope is free. Check the reported original operation if STOP is still unconfirmed.
 
 The viewer file is for discovery and read-only use. The SDK queue count reports MQTT submission. Check the LED Module for physical display. Use the versioned and matching SDK wheel from your kit provider. [Developer installation guide](https://developers.finnox.cn/docs/emoraos/install)
 
@@ -143,3 +152,9 @@ If Finnox returns a compact device record without the LED Module’s control cap
 LED Studio reports the selected LED Module’s 2.4G Receiver and control route using the current device status from Finnox. The 2.4G Receiver can be ready while the LED Module’s control route or output settings are still being verified.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Google release preparation guide](https://opensource.google/documentation/reference/releasing/preparing) · [Google Python style guide](https://google.github.io/styleguide/pyguide.html)
+
+### Returning to range and reconnecting USB
+
+On loss of its private wireless link, the lamp turns off the matrix. Firmware supporting the standby ring starts white breathing only after ten continuous seconds of link loss on the lamp clock. The browser can still preview locally. Standby indication and thermal or power protections run on the lamp. USB re-enumeration follows a separate path.
+
+Keep the original playing page open. Manager checks the lamp and boot, current route, independently confirmed shutdown, thermal permission, ownership and current settings. Wireless also checks the receiver, member slot, binding generation and new reservation. USB checks the new attachment of the same running lamp. After acquiring a fresh writer, Studio sends a newly rendered frame on a new stream. Stop, page closure, an explicit target change or a competing writer cancel resumption. Following a device reboot, wait for the current settings and start manually.

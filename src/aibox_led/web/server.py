@@ -1,4 +1,4 @@
-# File version: 0.3.55
+# File version: 0.3.67
 # SPDX-License-Identifier: MIT
 """Loopback browser interface for the independent Finnox LED producer."""
 from functools import partial
@@ -71,7 +71,11 @@ class Handler(SimpleHTTPRequestHandler):
                         '/api/output-timing': 'output_timing', '/api/frame-arrivals': 'frame_arrivals'}
                 options = {}
                 if path == '/api/status' and (page := self._page()):
-                    p.browser_heartbeat(page)
+                    if self.headers.get('X-Studio-Playback-Intent') == 'play':
+                        p.browser_heartbeat(page, playing=True)
+                    else:
+                        p.browser_heartbeat(page)
+                    options['browser_page'] = page
                 if path == '/api/evidence':
                     options = {'status_only': url.query == 'status_only=1',
                                'periodic_frame': url.query == 'periodic_frame=1'}
@@ -115,16 +119,20 @@ class Handler(SimpleHTTPRequestHandler):
                 result = p.select(body.get('device_id', ''))
             elif path in {'/api/template-stress-start', '/api/template-stress-update', '/api/template-submit', '/api/pulse'}:
                 raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
-            elif path in {'/api/start', '/api/update'}:
+            elif path in {'/api/start', '/api/resume', '/api/update'}:
                 if (body.get('mode', 'frame') != 'frame'
                         or body.keys() & {'stress_grant', 'stress_writer_id', 'template_stress'}):
                     raise FinnoxError(FRAME_ONLY_CODE, FRAME_ONLY_MESSAGE)
                 settings = body.get('settings')
                 if not isinstance(settings, dict):
                     raise ValueError('settings required')
-                if path == '/api/start':
+                if path in {'/api/start', '/api/resume'}:
                     page = self._page()
                     scope = {'browser_page': page} if page else {}
+                    if path == '/api/resume':
+                        if not page:
+                            raise ValueError('browser page required')
+                        scope['resume'] = True
                     result = p.start(settings, body.get('instance_id'), settings_revision=body.get('settings_revision'),
                                      engineering_readback=engineering_readback, **scope)
                 else:
@@ -136,6 +144,11 @@ class Handler(SimpleHTTPRequestHandler):
                 if page and cause not in BROWSER_EXIT_CAUSES:
                     raise ValueError('invalid browser exit')
                 scope = dict(browser_page=page, browser_cause=cause) if page else {}
+                cancel = body.get('cancel_playback')
+                if cancel is not None:
+                    if not page or not isinstance(cancel, str) or not 0 < len(cancel) <= 128:
+                        raise ValueError('invalid playback cancellation')
+                    scope['cancel_playback'] = cancel
                 result = p.stop(body.get('instance_id'), expected_writer_id=body.get('expected_writer_id'),
                                 engineering_readback=engineering_readback, **scope)
             elif path == '/api/shutdown-readback':

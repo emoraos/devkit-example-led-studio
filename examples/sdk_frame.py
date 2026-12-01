@@ -1,6 +1,6 @@
-# File version: 0.3.59
+# File version: 0.3.66
 # SPDX-License-Identifier: MIT
-"""Display a dim amber frame for one second using the public SDK."""
+"""Display a dim RGB frame or one user-coordinate pixel using the public SDK."""
 import argparse
 import sys
 import time
@@ -12,8 +12,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("access", help="Operator app-access.json exported by EmoraOS Dev Kit Manager")
     parser.add_argument("uid", help="Full 24-hex hardware UID of the LED Module")
+    parser.add_argument("--point", nargs=2, type=int, choices=range(1, 9), metavar=("X", "Y"),
+                        help="Set one LED Module pixel, with X and Y from 1 to 8")
     args = parser.parse_args()
-    frame = bytes((24, 8, 0)) * 64
+    rgb = (24, 8, 0)
+    if args.point is None:
+        frame = bytes(rgb) * 64
+    else:
+        try:
+            from emoraos_manager import pixel_frame
+        except ImportError:
+            parser.error("--point requires the LED coordinate helper from the matching Manager Python SDK")
+        frame = pixel_frame(*args.point, rgb)
     queued = 0
     try:
         with Client(args.access) as client:
