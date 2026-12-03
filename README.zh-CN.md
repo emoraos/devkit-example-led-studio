@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.68 -->
+<!-- File version: 0.3.69 -->
 
 [English](README.md)
 
@@ -130,6 +130,16 @@ aibox-led-soak --help
 ```
 
 仓库测试使用模拟的 LED Module、本地服务和可控时钟，覆盖离线预览、页面操作、启动时限、兼容导入和资源定位。另用 Finnox 软件夹具可验证 SDK 连接、逐帧提交、写入者清理。真实 USB／无线链路、实际出光和性能需要实板测试。
+
+## Manager 示例程序发行
+
+从稳定标签构建 wheel，再使用发行方的 Ed25519 密钥生成两个平台的 Manager 更新包。
+
+```sh
+python tools/build_demo_release.py dist/aibox_led_studio-0.3.69-py3-none-any.whl demo-release --signing-key "$LED_STUDIO_DEMO_KEY"
+```
+
+两个 `.emoraos-demo.zip`、`demo-release.json` 和 `demo-release.ed25519` 随同版本发行。离线导入时，在 Manager 中选择本平台的离线 ZIP。Manager 使用随包 Python 和 SDK 0.4.3，经正常启动器和 operator 权限校验打开 LED Studio。发行方保管私钥，向 Manager 提供发行公钥。
 
 ## 文件版本
 

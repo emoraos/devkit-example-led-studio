@@ -1,6 +1,6 @@
 # LED Studio
 
-<!-- File version: 0.3.68 -->
+<!-- File version: 0.3.69 -->
 
 [简体中文](README.zh-CN.md)
 
@@ -130,6 +130,16 @@ aibox-led-soak --help
 ```
 
 The repository tests use simulated LED Modules, a loopback server and controllable time. They cover preview, UI actions, launch lifetime, compatibility imports and asset lookup. A separate Finnox fixture can verify SDK connections, frame submission and writer cleanup. Actual USB/RF behavior, display output and performance require a physical test.
+
+## Manager Demo releases
+
+Build the wheel from the stable source tag. Use the issuer's Ed25519 key to package the same resources for the two Manager targets.
+
+```sh
+python tools/build_demo_release.py dist/aibox_led_studio-0.3.69-py3-none-any.whl demo-release --signing-key "$LED_STUDIO_DEMO_KEY"
+```
+
+The two `.emoraos-demo.zip` files belong beside `demo-release.json` and `demo-release.ed25519` on the versioned release. Use the platform's offline ZIP with Manager's local Demo import. Manager uses its bundled Python and SDK 0.4.3, the normal LED Studio launcher and the existing operator access checks. The issuer keeps the private key and supplies the public key for Manager's trusted publisher configuration.
 
 ## File versions
 

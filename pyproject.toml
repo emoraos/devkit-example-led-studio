@@ -1,11 +1,11 @@
-# File version: 0.3.68
+# File version: 0.3.69
 [build-system]
 requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "aibox-led-studio"
-version = "0.3.68"
+version = "0.3.69"
 description = "LED Studio sends full frames to the EmoraOS Dev Kit LED Module"
 readme = "README.md"
 license = "MIT"
