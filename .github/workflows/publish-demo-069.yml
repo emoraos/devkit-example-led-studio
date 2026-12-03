@@ -1,0 +1,31 @@
+name: Publish LED Studio v0.3.69 assets
+
+on:
+  push:
+    branches:
+      - release/v0.3.69-demo-assets
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-led-studio-v0.3.69
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the exact publication input
+        env:
+          PUBLISH_REF: ${{ github.ref_name }}
+          PUBLISH_COMMIT: ${{ github.sha }}
+        run: |
+          git clone --depth 1 --branch "$PUBLISH_REF" "https://github.com/$GITHUB_REPOSITORY.git" release-input
+          test "$(git -C release-input rev-parse HEAD)" = "$PUBLISH_COMMIT"
+      - name: Verify, upload and publish
+        working-directory: release-input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash publish/release.sh

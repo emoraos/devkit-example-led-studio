@@ -1,0 +1,24 @@
+{
+  "schema": "emoraos.studio.release/1",
+  "id": "led_studio",
+  "name": "LED Studio",
+  "repository": "emoraos/devkit-example-led-studio",
+  "commit": "f5b41d3868216aabcdb15c2b0e6669f9c1b064a6",
+  "version": "0.3.69",
+  "launcher": 1,
+  "scope": "led-operator",
+  "sdk_min": "0.4.3",
+  "sdk_before": "0.4.4",
+  "platforms": {
+    "linux-x86_64": {
+      "file": "led_studio-0.3.69-linux-x86_64.emoraos-demo.zip",
+      "bytes": 106922,
+      "sha256": "1b3286da46c11043d5483ba6e1027159acd76d6f046b30073ddddb240258c517"
+    },
+    "windows-x86_64": {
+      "file": "led_studio-0.3.69-windows-x86_64.emoraos-demo.zip",
+      "bytes": 106922,
+      "sha256": "1b3286da46c11043d5483ba6e1027159acd76d6f046b30073ddddb240258c517"
+    }
+  }
+}
